@@ -2,6 +2,11 @@
 
 Standalone, zero-bloat AI-friendly Signed Distance Field (SDF) DSL and watertight `manifold3d 4.0` mesh engine.
 
+> **Documentation**
+> - **用户使用手册（中文完整指南）**: [docs/USER_GUIDE.md](docs/USER_GUIDE.md)
+> - **AI / LLM 编程指南（给 AI 看的最佳实践与避坑）**: [docs/AI_GUIDE.md](docs/AI_GUIDE.md)
+> - **Agent Skill Playbook**: [skills/koicad-sdf/SKILL.md](skills/koicad-sdf/SKILL.md)
+
 ## Quickstart
 
 ```bash
