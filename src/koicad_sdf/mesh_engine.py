@@ -113,16 +113,27 @@ def _compute_grid_shape(
     max_resolution: int,
 ) -> tuple[np.ndarray, np.ndarray, float]:
     res = max(_MIN_AXIS_SAMPLES, min(int(resolution), int(max_resolution)))
-    step = float(np.max(ext)) / max(1, res - 1)
+    max_ext = float(np.max(ext))
+    step = max_ext / max(1, res - 1)
     dims = np.maximum(_MIN_AXIS_SAMPLES, np.ceil(ext / step).astype(np.int64) + 1)
+
+    # Protect slender axes (e.g. tall floor lamps, slim stems/legs) from starving
+    # under a single long axis, and keep boosted slender axes odd so symmetric
+    # centers land directly on grid samples instead of falling between voxels.
+    slender_floor = min(res, max(_MIN_AXIS_SAMPLES, min(41, int(round(res * 0.55)))))
+    slender_mask = ext < (0.85 * max_ext)
+    if np.any(slender_mask):
+        boosted = np.maximum(dims, slender_floor)
+        boosted = np.minimum(res, boosted | 1)
+        dims = np.where(slender_mask, boosted, dims)
 
     while int(dims[0] * dims[1] * dims[2]) > _MAX_VOXELS:
         ratio = float(dims[0] * dims[1] * dims[2]) / float(_MAX_VOXELS)
-        step *= (ratio ** (1.0 / 3.0)) * 1.02
-        dims = np.maximum(_MIN_AXIS_SAMPLES, np.ceil(ext / step).astype(np.int64) + 1)
+        scale = (ratio ** (1.0 / 3.0)) * 1.02
+        dims = np.maximum(_MIN_AXIS_SAMPLES, np.floor(dims / scale).astype(np.int64))
 
     spacing = ext / (dims.astype(np.float64) - 1.0)
-    return dims, spacing, step
+    return dims, spacing, float(np.max(spacing))
 
 
 def _eval_sdf_chunked_f32(
@@ -792,6 +803,7 @@ def _sdf_to_manifold_impl(
         "project_ms": float(project_ms),
         "mean_abs_residual_mm": float(mean_abs_residual_mm),
         "max_abs_residual_mm": float(max_abs_residual_mm),
+        "num_components": int(len(man.decompose())),
     }
     return man, stats
 

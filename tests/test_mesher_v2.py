@@ -320,19 +320,49 @@ def test_narrow_band_captures_unbounded_small_feature() -> None:
 
 
 def test_narrow_band_all_blocks_active_fallback_reports_false() -> None:
-    # A dense gyroid filling the entire low-res box activates every coarse block and
+    # A dense gyroid filling the box at res>=24 activates every coarse block and
     # falls back to dense evaluation; telemetry must report narrow_band_used=False.
-    g = gyroid(period=20.0, thickness=4.0)
+    g = gyroid(period=12.0, thickness=3.0)
     man, stats = sdf_to_manifold_with_stats(
         g,
-        (-20.0, -20.0, -20.0),
-        (20.0, 20.0, 20.0),
-        resolution=16,
+        (-30.0, -30.0, -30.0),
+        (30.0, 30.0, 30.0),
+        resolution=28,
         clip_to_box=True,
         narrow_band=True,
         project_steps=0,
     )
     _assert_valid_manifold(man)
+    assert stats["total_voxels"] >= 24**3
     assert stats["narrow_band_used"] is False
+
+
+def test_slender_floor_lamp_stem_and_thin_shade_stay_connected() -> None:
+    """Regression: a tall slender floor lamp (1:3.76 aspect, r=15mm stem) must stay 1 connected body at res=72."""
+    from koicad_sdf import box as sdf_box, cylinder, stack_z
+
+    foot = revolve([(155.0, 0.0), (145.0, 24.0), (42.0, 46.0)], smooth_profile=True)
+    stem = cylinder(15.0, 1180.0)
+    shade_out = revolve([(200.0, 0.0), (185.0, 175.0), (110.0, 340.0)], smooth_profile=True)
+    shade_in = revolve([(184.0, -6.0), (169.0, 175.0), (94.0, 346.0)], smooth_profile=True)
+    # Spider hub & 3 radial spokes reaching r=193mm into the 184..200mm shade wall
+    spider = sdf_box((386.0, 16.0, 26.0), center=(0.0, 0.0, 24.0)).circular_array(3)
+    shade = shade_out.diff(shade_in, k=2.0).union(spider, k=4.0)
+    lamp = stack_z([foot, stem, shade], overlap=22.0, k=8.0, z0=0.0)
+    lamp = lamp.fit_box({"min": (-210.0, -210.0, 0.0), "max": (210.0, 210.0, 1580.0)}, anchor_z="min")
+
+    man, stats = sdf_to_manifold_with_stats(
+        lamp,
+        (-210.0, -210.0, 0.0),
+        (210.0, 210.0, 1580.0),
+        resolution=72,
+    )
+    _assert_valid_manifold(man)
+    assert stats["num_components"] == 1
+    # Verify the mid-stem (z = 680..720) is physically solid (simplify collapses straight
+    # vertical edges, so test true cross-section volume via manifold intersection).
+    mid_slice = man ^ m3d.Manifold.cube((420.0, 420.0, 40.0), True).translate((0.0, 0.0, 700.0))
+    assert mid_slice.volume() > 20_000.0
+
 
 
