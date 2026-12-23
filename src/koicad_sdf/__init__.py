@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from .bounds import Bounds3
 from .mesh_engine import (
     OrganicMeshError,
     apply_rigid_csg,
@@ -26,6 +27,7 @@ from .primitives import (
     smooth_union,
     sphere,
     spline_tube,
+    stack_z,
     tapered_capsule,
     torus,
     union_all,
@@ -41,6 +43,7 @@ from .sandbox import (
 
 __all__ = [
     "ALLOWED_SDF_IMPORTS",
+    "Bounds3",
     "OrganicMeshError",
     "SDF3",
     "SUPPORTED_SDF_PRESETS",
@@ -68,6 +71,7 @@ __all__ = [
     "smooth_union",
     "sphere",
     "spline_tube",
+    "stack_z",
     "tapered_capsule",
     "torus",
     "union_all",
