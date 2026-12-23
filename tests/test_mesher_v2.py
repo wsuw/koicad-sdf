@@ -8,6 +8,7 @@ import pytest
 
 from koicad_sdf import (
     OrganicMeshError,
+    SDF3,
     box,
     gyroid,
     revolve,
@@ -237,4 +238,84 @@ def test_auto_bounding_rejects_empty_invalid_bounds() -> None:
     disjoint = box((10.0, 10.0, 10.0)) & box((10.0, 10.0, 10.0), center=(100.0, 0.0, 0.0))
     with pytest.raises(OrganicMeshError, match="invalid/empty"):
         sdf_to_manifold(disjoint)
+
+
+def _count_sentinel_crossing_mc_edges(padded: np.ndarray) -> int:
+    """Count interior 6-adjacent edges that cross zero against a ±1e3 sentinel."""
+    g = padded[1:-1, 1:-1, 1:-1]
+    is_sent = np.abs(g) >= 999.0
+    total = 0
+    for a, b, sa, sb in (
+        (g[:-1, :, :], g[1:, :, :], is_sent[:-1, :, :], is_sent[1:, :, :]),
+        (g[:, :-1, :], g[:, 1:, :], is_sent[:, :-1, :], is_sent[:, 1:, :]),
+        (g[:, :, :-1], g[:, :, 1:], is_sent[:, :, :-1], is_sent[:, :, 1:]),
+    ):
+        crossing = ((a <= 0.0) & (b > 0.0)) | ((a > 0.0) & (b <= 0.0))
+        total += int(np.sum(crossing & (sa | sb)))
+    return total
+
+
+def test_narrow_band_steep_non_lipschitz_zero_sentinel_edges_and_matches_dense() -> None:
+    import koicad_sdf.mesh_engine as me
+
+    cases = [
+        (
+            box((60.0, 2.5, 80.0)).twist(6.0),
+            (-36.0, -36.0, -45.0),
+            (36.0, 36.0, 45.0),
+            72,
+        ),
+        (
+            sphere(30.0).noise(amplitude_mm=8.0, freq_mm=12.0),
+            (-45.0, -45.0, -45.0),
+            (45.0, 45.0, 45.0),
+            64,
+        ),
+    ]
+    for sdf, bmin_t, bmax_t, res in cases:
+        bmin = np.asarray(bmin_t, dtype=np.float64)
+        bmax = np.asarray(bmax_t, dtype=np.float64)
+        dims, spacing, _ = me._compute_grid_shape(bmax - bmin, res, me._MAX_RESOLUTION)
+        padded, _, used_nb = me._evaluate_padded_grid_narrow_band(
+            sdf, bmin, bmax, dims, spacing
+        )
+        assert used_nb is True
+        assert _count_sentinel_crossing_mc_edges(padded) == 0
+
+        man_dense, _ = sdf_to_manifold_with_stats(
+            sdf,
+            bmin_t,
+            bmax_t,
+            resolution=res,
+            narrow_band=False,
+            project_steps=0,
+            simplify_tol_mm=0.0,
+        )
+        man_nb, st_nb = sdf_to_manifold_with_stats(
+            sdf,
+            bmin_t,
+            bmax_t,
+            resolution=res,
+            narrow_band=True,
+            project_steps=0,
+            simplify_tol_mm=0.0,
+        )
+        _assert_valid_manifold(man_dense)
+        _assert_valid_manifold(man_nb)
+        assert st_nb["narrow_band_used"] is True
+        assert abs(man_nb.volume() - man_dense.volume()) / man_dense.volume() < 0.005
+
+
+def test_narrow_band_captures_unbounded_small_feature() -> None:
+    tiny_unbounded = SDF3(sphere(3.0, center=(3.0, -2.0, 5.0))._fn, None)
+    man = sdf_to_manifold(
+        tiny_unbounded,
+        (-80.0, -80.0, -80.0),
+        (80.0, 80.0, 80.0),
+        resolution=96,
+        narrow_band=True,
+    )
+    _assert_valid_manifold(man)
+    assert man.volume() > 60.0
+
 

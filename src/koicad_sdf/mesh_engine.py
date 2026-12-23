@@ -358,27 +358,94 @@ def _evaluate_padded_grid_narrow_band(
         bx_of_x[:, None, None], by_of_y[None, :, None], bz_of_z[None, None, :]
     ]
 
-    fine_active = block_active[
-        bx_of_x[:, None, None], by_of_y[None, :, None], bz_of_z[None, None, :]
-    ]
-    # Include the upper shared boundary voxel (+1 along X, Y, Z) of every active block
-    # so every Marching Cubes cell inside an active block has 8 exact SDF corners.
-    fine_active[1:, :, :] = np.logical_or(fine_active[1:, :, :], fine_active[:-1, :, :])
-    fine_active[:, 1:, :] = np.logical_or(fine_active[:, 1:, :], fine_active[:, :-1, :])
-    fine_active[:, :, 1:] = np.logical_or(fine_active[:, :, 1:], fine_active[:, :, :-1])
+    def _blocks_to_fine(blocks: np.ndarray) -> np.ndarray:
+        fa = blocks[
+            bx_of_x[:, None, None], by_of_y[None, :, None], bz_of_z[None, None, :]
+        ]
+        # Include the upper shared boundary voxel (+1 along X, Y, Z) of every active block
+        # so every Marching Cubes cell inside an active block has 8 exact SDF corners.
+        fa[1:, :, :] = np.logical_or(fa[1:, :, :], fa[:-1, :, :])
+        fa[:, 1:, :] = np.logical_or(fa[:, 1:, :], fa[:, :-1, :])
+        fa[:, :, 1:] = np.logical_or(fa[:, :, 1:], fa[:, :, :-1])
+        return fa
 
-    ix, iy, iz = np.nonzero(fine_active)
-    n_active = int(ix.size)
-    eval_points += n_active
+    def _eval_mask_into_grid(mask: np.ndarray) -> int:
+        ix, iy, iz = np.nonzero(mask)
+        n_pts = int(ix.size)
+        for s0 in range(0, n_pts, _EVAL_CHUNK_SIZE):
+            s1 = min(n_pts, s0 + _EVAL_CHUNK_SIZE)
+            pts = np.empty((s1 - s0, 3), dtype=np.float32)
+            pts[:, 0] = xs[ix[s0:s1]]
+            pts[:, 1] = ys[iy[s0:s1]]
+            pts[:, 2] = zs[iz[s0:s1]]
+            vals = _eval_sdf_chunked_f32(sdf, pts)
+            grid_interior[ix[s0:s1], iy[s0:s1], iz[s0:s1]] = vals
+        return n_pts
 
-    for s0 in range(0, n_active, _EVAL_CHUNK_SIZE):
-        s1 = min(n_active, s0 + _EVAL_CHUNK_SIZE)
-        pts = np.empty((s1 - s0, 3), dtype=np.float32)
-        pts[:, 0] = xs[ix[s0:s1]]
-        pts[:, 1] = ys[iy[s0:s1]]
-        pts[:, 2] = zs[iz[s0:s1]]
-        vals = _eval_sdf_chunked_f32(sdf, pts)
-        grid_interior[ix[s0:s1], iy[s0:s1], iz[s0:s1]] = vals
+    fine_active = _blocks_to_fine(block_active)
+    eval_points += _eval_mask_into_grid(fine_active)
+    evaluated = fine_active
+
+    # Stage 3: Frontier sign-consistency expansion for non-unit-Lipschitz SDFs.
+    # Whenever an evaluated interior voxel 6-adjacent to an unevaluated interior voxel
+    # disagrees in sign with that neighbor's ±1e3 sentinel, activate the neighbor's coarse
+    # block and evaluate its fine voxels. Guarantees zero sentinel-crossing MC edges.
+    while not bool(np.all(block_active)):
+        conflict = np.zeros_like(evaluated)
+
+        a_ev, b_ev = evaluated[:-1, :, :], evaluated[1:, :, :]
+        a_v, b_v = grid_interior[:-1, :, :], grid_interior[1:, :, :]
+        conflict[1:, :, :] |= (
+            a_ev
+            & (~b_ev)
+            & (((a_v <= 0.0) & (b_v > 0.0)) | ((a_v >= 0.0) & (b_v < 0.0)))
+        )
+        conflict[:-1, :, :] |= (
+            b_ev
+            & (~a_ev)
+            & (((b_v <= 0.0) & (a_v > 0.0)) | ((b_v >= 0.0) & (a_v < 0.0)))
+        )
+
+        a_ev, b_ev = evaluated[:, :-1, :], evaluated[:, 1:, :]
+        a_v, b_v = grid_interior[:, :-1, :], grid_interior[:, 1:, :]
+        conflict[:, 1:, :] |= (
+            a_ev
+            & (~b_ev)
+            & (((a_v <= 0.0) & (b_v > 0.0)) | ((a_v >= 0.0) & (b_v < 0.0)))
+        )
+        conflict[:, :-1, :] |= (
+            b_ev
+            & (~a_ev)
+            & (((b_v <= 0.0) & (a_v > 0.0)) | ((b_v >= 0.0) & (a_v < 0.0)))
+        )
+
+        a_ev, b_ev = evaluated[:, :, :-1], evaluated[:, :, 1:]
+        a_v, b_v = grid_interior[:, :, :-1], grid_interior[:, :, 1:]
+        conflict[:, :, 1:] |= (
+            a_ev
+            & (~b_ev)
+            & (((a_v <= 0.0) & (b_v > 0.0)) | ((a_v >= 0.0) & (b_v < 0.0)))
+        )
+        conflict[:, :, :-1] |= (
+            b_ev
+            & (~a_ev)
+            & (((b_v <= 0.0) & (a_v > 0.0)) | ((b_v >= 0.0) & (a_v < 0.0)))
+        )
+
+        cx_i, cy_i, cz_i = np.nonzero(conflict)
+        if cx_i.size == 0:
+            break
+
+        new_blocks = np.zeros_like(block_active)
+        new_blocks[bx_of_x[cx_i], by_of_y[cy_i], bz_of_z[cz_i]] = True
+        new_blocks &= ~block_active
+        if not bool(np.any(new_blocks)):
+            break
+
+        block_active |= new_blocks
+        new_fine = _blocks_to_fine(new_blocks) & (~evaluated)
+        eval_points += _eval_mask_into_grid(new_fine)
+        evaluated |= new_fine
 
     return padded, eval_points, True
 
