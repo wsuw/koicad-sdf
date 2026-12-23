@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "koicad-sdf"
+version = "2.0.0"
+description = "Standalone vectorized NumPy Signed Distance Field (SDF) DSL and watertight manifold3d mesh engine"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11,<3.13"
+dependencies = [
+    "numpy>=2.0",
+    "manifold3d>=4.0.0,<5",
+    "PyMCubes>=0.1.6",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.scripts]
+koicad-sdf = "koicad_sdf.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["koicad_sdf*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
