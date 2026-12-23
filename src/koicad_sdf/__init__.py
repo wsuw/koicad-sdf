@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+from .bench import run_benchmark
 from .bounds import Bounds3
+from .docs import format_sdk_reference_markdown, get_sdk_reference
+from .exporters import export_glb, export_mesh, export_obj, export_stl
 from .mesh_engine import (
     OrganicMeshError,
     apply_rigid_csg,
@@ -65,13 +68,20 @@ __all__ = [
     "evaluate_sdf_preset",
     "execute_sdf_script",
     "expand_manifold_clearance",
+    "export_glb",
+    "export_mesh",
+    "export_obj",
+    "export_stl",
     "extrude_polygon",
+    "format_sdk_reference_markdown",
+    "get_sdk_reference",
     "gyroid",
     "loft_sections",
     "manifold_to_arrays",
     "plane",
     "revolve",
     "rounded_box",
+    "run_benchmark",
     "schwarz_p",
     "sdf_to_manifold",
     "sdf_to_manifold_with_stats",

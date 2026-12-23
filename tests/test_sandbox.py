@@ -1183,3 +1183,182 @@ def test_evaluate_sdf_preset_all_four() -> None:
     ]:
         with pytest.raises(OrganicMeshError):
             evaluate_sdf_preset(bad_preset, bad_opts, bmin, bmax, resolution=24)
+
+
+def test_sandbox_v2_revolve_stack_z_and_fit_box() -> None:
+    box = {
+        "min": (-40.0, -40.0, 0.0),
+        "max": (40.0, 40.0, 120.0),
+        "size": (80.0, 80.0, 120.0),
+        "center": (0.0, 0.0, 60.0),
+    }
+    script = """
+def build(sdf, m3d, params, box):
+    base = sdf.revolve(
+        [(24.0, 0.0), (20.0, 12.0), (14.0, 20.0)],
+        smooth_profile=True,
+        samples_per_seg=6,
+    )
+    stem = sdf.loft_sections(
+        [
+            {"z": 0.0, "circle": 14.0},
+            {"z": 35.0, "ellipse": (18.0, 14.0), "offset": (2.0, 0.0), "angle_deg": 15.0},
+            {"z": 70.0, "rect": (26.0, 22.0), "radius": 5.0},
+        ],
+        interp="catmull_rom",
+    )
+    cap = sdf.extrude_polygon(
+        [(-18.0, -14.0), (18.0, -14.0), (22.0, 14.0), (-22.0, 14.0)],
+        height=14.0,
+        bevel=2.5,
+    )
+    # Read bounds properties safely
+    b = base.bounds
+    assert b is not None and b.is_valid
+    assert abs(b.z_min - 0.0) < 1e-6
+    assert len(b.size) == 3 and len(b.center) == 3
+    assert abs(base.z_min - 0.0) < 1e-6
+    assert base.z_max > 19.0
+    assert len(base.size) == 3 and len(base.center) == 3
+    tb = base.tight_bounds(resolution=16)
+    assert tb.is_valid
+
+    assembled = sdf.stack_z([base, stem], overlap=2.0, k=3.0, z0=0.0)
+    top = cap.sit_on(assembled, overlap=2.0).center_xy()
+    sculpture = assembled.union(top, k=2.0).align(z="min", to=(0.0, 0.0, 0.0))
+    return sculpture.fit_box(box, margin=2.0, keep_aspect=True, anchor_z="min")
+"""
+    man = execute_sdf_script(script, {}, box, resolution=48)
+    _assert_watertight(man)
+    bb = man.bounding_box()
+    # Fits cleanly inside box with ~2mm margin (allowing marching cubes / voxel tol)
+    assert bb[0] >= box["min"][0] - 0.5
+    assert bb[1] >= box["min"][1] - 0.5
+    assert bb[2] >= box["min"][2] - 0.5
+    assert bb[3] <= box["max"][0] + 0.5
+    assert bb[4] <= box["max"][1] + 0.5
+    assert bb[5] <= box["max"][2] + 0.5
+    # Grounded near z_min + margin = 2.0
+    assert abs(bb[2] - 2.0) < 3.5
+
+
+def test_sandbox_v2_box_none_auto_bounds() -> None:
+    auto_script = """
+def build(sdf, m3d, params, box):
+    assert box is None
+    return sdf.revolve([(25.0, 0.0), (35.0, 30.0), (18.0, 70.0)], smooth_profile=True)
+"""
+    man = execute_sdf_script(auto_script, {}, None, resolution=44)
+    _assert_watertight(man)
+    bb = man.bounding_box()
+    assert bb[2] >= -1.5 and bb[5] <= 71.5
+    assert bb[3] - bb[0] > 50.0
+
+    # Hybrid script returning Manifold directly with box=None
+    man_script = """
+def build(sdf, m3d, params, box):
+    shape = sdf.revolve([(20.0, 0.0), (20.0, 40.0)])
+    body = sdf.to_manifold(shape, resolution=36)
+    bore = m3d.Manifold.cylinder(60.0, 6.0, 6.0, quality=24, center=True).translate((0.0, 0.0, 20.0))
+    return body - bore
+"""
+    man2 = execute_sdf_script(man_script, None, None, resolution=36)
+    _assert_watertight(man2)
+
+    # Indexing box["size"] when box=None raises OrganicMeshError instructing --box
+    needs_box_script = """
+def build(sdf, m3d, params, box):
+    sx, sy, sz = box["size"]
+    return sdf.box((sx, sy, sz))
+"""
+    with pytest.raises(OrganicMeshError, match="--box"):
+        execute_sdf_script(needs_box_script, {}, None, resolution=24)
+
+
+def test_sandbox_v2_bounds_and_dos_guards() -> None:
+    # 1. Mutating shape.bounds.bmin is rejected
+    mutate_bounds_script = """
+def build(sdf, m3d, params, box):
+    s = sdf.sphere(15.0)
+    s.bounds.bmin = (0.0, 0.0, 0.0)
+    return s
+"""
+    with pytest.raises(SdfSandboxViolationError):
+        execute_sdf_script(mutate_bounds_script, {}, _DEFAULT_BOX, resolution=24)
+
+    # 2. Referencing Bounds3 directly is forbidden
+    raw_bounds_script = """
+def build(sdf, m3d, params, box):
+    _ = Bounds3((0, 0, 0), (1, 1, 1))
+    return sdf.sphere(10.0)
+"""
+    with pytest.raises(SdfSandboxViolationError):
+        execute_sdf_script(raw_bounds_script, {}, _DEFAULT_BOX, resolution=24)
+
+    # 3. revolve profile_rz > 256 points is rejected
+    revolve_dos_script = """
+def build(sdf, m3d, params, box):
+    pts = [(10.0 + (i % 5), float(i)) for i in range(300)]
+    return sdf.revolve(pts)
+"""
+    with pytest.raises(SdfSandboxViolationError):
+        execute_sdf_script(revolve_dos_script, {}, _DEFAULT_BOX, resolution=24)
+
+    # 4. loft_sections > 32 sections is rejected
+    loft_dos_script = """
+def build(sdf, m3d, params, box):
+    secs = [{"z": float(i * 2), "circle": 10.0} for i in range(40)]
+    return sdf.loft_sections(secs)
+"""
+    with pytest.raises(SdfSandboxViolationError):
+        execute_sdf_script(loft_dos_script, {}, _DEFAULT_BOX, resolution=24)
+
+    # 5. NaN in extrude_polygon raises OrganicMeshError
+    nan_extrude_script = """
+def build(sdf, m3d, params, box):
+    return sdf.extrude_polygon([(0.0, 0.0), (10.0, 0.0), (float("nan"), 10.0)], 20.0)
+"""
+    with pytest.raises(OrganicMeshError):
+        execute_sdf_script(nan_extrude_script, {}, _DEFAULT_BOX, resolution=24)
+
+    # 6. stack_z exceeding _MAX_SDF_NODES raises SdfSandboxViolationError
+    stack_dos_script = """
+def build(sdf, m3d, params, box):
+    chunk = sdf.union_all([sdf.sphere(5.0) for _ in range(100)])
+    return sdf.stack_z([chunk for _ in range(15)])
+"""
+    with pytest.raises(SdfSandboxViolationError):
+        execute_sdf_script(stack_dos_script, {}, _DEFAULT_BOX, resolution=24)
+
+    # 7. Calling str.center() still blocked (no regression from allowing .center on SDF3/Bounds3)
+    str_center_script = """
+def build(sdf, m3d, params, box):
+    _ = "abc".center(1000000)
+    return sdf.sphere(10.0)
+"""
+    with pytest.raises(SdfSandboxViolationError):
+        execute_sdf_script(str_center_script, {}, _DEFAULT_BOX, resolution=24)
+
+    # 8. tight_bounds clamps resolution <= 32 cleanly without hanging, and internal _bounds is blocked
+    tight_script = """
+def build(sdf, m3d, params, box):
+    s = sdf.sphere(15.0, center=(0.0, 0.0, 30.0))
+    tb = s.tight_bounds(resolution=5000)
+    assert tb.is_valid
+    assert len(tb.bmin) == 3 and len(tb.bmax) == 3
+    return s
+"""
+    t0 = time.perf_counter()
+    man = execute_sdf_script(tight_script, {}, _DEFAULT_BOX, resolution=24)
+    assert time.perf_counter() - t0 < 2.0
+    _assert_watertight(man)
+
+    leak_bounds_script = """
+def build(sdf, m3d, params, box):
+    s = sdf.sphere(15.0)
+    _ = s.bounds._bounds
+    return s
+"""
+    with pytest.raises(SdfSandboxViolationError):
+        execute_sdf_script(leak_bounds_script, {}, _DEFAULT_BOX, resolution=24)
+
