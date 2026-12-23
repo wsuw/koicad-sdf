@@ -8,6 +8,7 @@ from .mesh_engine import (
     expand_manifold_clearance,
     manifold_to_arrays,
     sdf_to_manifold,
+    sdf_to_manifold_with_stats,
 )
 from .primitives import (
     SDF3,
@@ -73,6 +74,7 @@ __all__ = [
     "rounded_box",
     "schwarz_p",
     "sdf_to_manifold",
+    "sdf_to_manifold_with_stats",
     "slab",
     "smooth_diff",
     "smooth_intersect",

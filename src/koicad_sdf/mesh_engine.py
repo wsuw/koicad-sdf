@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import math
-from typing import Sequence
+import time
+from typing import Any, Sequence
 
 import manifold3d as m3d
 import mcubes
@@ -9,13 +10,101 @@ import numpy as np
 
 from .primitives import SDF3
 
-_MAX_VOXELS = 850_000
+_MAX_RESOLUTION = 160
+_MAX_VOXELS = 2_400_000
 _EVAL_CHUNK_SIZE = 250_000
 _MIN_AXIS_SAMPLES = 12
+_NARROW_BAND_MIN_VOXELS = 24**3
+_NARROW_BAND_BLOCK_SIZE = 4
+_NARROW_BAND_SENTINEL = np.float32(1e3)
 
 
 class OrganicMeshError(ValueError):
     """Raised when SDF meshing, manifold validation, or rigid CSG fails."""
+
+
+def _resolve_eval_bounds(
+    sdf: SDF3,
+    bounds_min: Sequence[float] | None,
+    bounds_max: Sequence[float] | None,
+    auto_pad_mm: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    if (bounds_min is None) != (bounds_max is None):
+        raise OrganicMeshError(
+            "bounds_min and bounds_max must either both be provided or both be None"
+        )
+
+    if bounds_min is None and bounds_max is None:
+        pad = float(auto_pad_mm)
+        if not math.isfinite(pad) or pad < 0.0:
+            raise OrganicMeshError(
+                f"auto_pad_mm must be finite and >= 0, got {auto_pad_mm!r}"
+            )
+        sb = sdf.bounds
+        if sb is None:
+            raise OrganicMeshError(
+                "Cannot auto-bound an unbounded SDF (sdf.bounds is None); "
+                "provide explicit bounds_min and bounds_max or intersect with a bounded shape"
+            )
+        if not sb.is_valid:
+            raise OrganicMeshError(
+                f"Cannot auto-bound SDF with invalid/empty bounds ({sb}); "
+                "provide explicit bounds_min and bounds_max or inspect CSG geometry"
+            )
+        bmin = np.asarray(sb.bmin, dtype=np.float64) - pad
+        bmax = np.asarray(sb.bmax, dtype=np.float64) + pad
+    else:
+        bmin = np.asarray(bounds_min, dtype=np.float64)
+        bmax = np.asarray(bounds_max, dtype=np.float64)
+        if bmin.shape != (3,) or bmax.shape != (3,):
+            raise OrganicMeshError("bounds_min and bounds_max must be 3-element sequences")
+        if not (np.all(np.isfinite(bmin)) and np.all(np.isfinite(bmax))):
+            raise OrganicMeshError("bounds_min and bounds_max must be finite")
+
+    ext = bmax - bmin
+    if np.any(ext <= 0.0):
+        raise OrganicMeshError(
+            f"bounds_max must be strictly greater than bounds_min on all axes, got ext={ext.tolist()}"
+        )
+    return bmin, bmax, ext
+
+
+def _format_empty_volume_error(
+    sdf: SDF3,
+    bmin: np.ndarray,
+    bmax: np.ndarray,
+) -> str:
+    eb_min = tuple(round(float(v), 3) for v in bmin)
+    eb_max = tuple(round(float(v), 3) for v in bmax)
+    sb = sdf.bounds
+    if sb is not None and sb.is_valid:
+        sb_min = tuple(round(float(v), 3) for v in sb.bmin)
+        sb_max = tuple(round(float(v), 3) for v in sb.bmax)
+        disjoint = any(
+            sb.bmax[i] < float(bmin[i]) or sb.bmin[i] > float(bmax[i])
+            for i in range(3)
+        )
+        rel = (
+            "does not overlap eval_bounds"
+            if disjoint
+            else "overlaps eval_bounds (feature may be thinner than the current voxel spacing)"
+        )
+        return (
+            f"SDF produced an empty volume inside eval_bounds=({eb_min}, {eb_max}); "
+            f"shape_bounds=({sb_min}, {sb_max}) {rel}. "
+            "Try positioning the shape with .fit_box(box) or .align(z='min'), "
+            "or widen bounds / increase resolution."
+        )
+    if sb is not None and not sb.is_valid:
+        return (
+            f"SDF produced an empty volume inside eval_bounds=({eb_min}, {eb_max}); "
+            f"shape_bounds=({sb.bmin}, {sb.bmax}) is empty/invalid. "
+            "Check CSG intersections/cuts or reposition with .fit_box(box) or .align(z='min')."
+        )
+    return (
+        f"SDF produced an empty volume inside eval_bounds=({eb_min}, {eb_max}); "
+        "shape is unbounded (shape_bounds=None)."
+    )
 
 
 def _compute_grid_shape(
@@ -36,20 +125,51 @@ def _compute_grid_shape(
     return dims, spacing, step
 
 
-def _evaluate_padded_grid(
+def _eval_sdf_chunked_f32(
+    sdf: SDF3,
+    pts: np.ndarray,
+    *,
+    raise_on_nonfinite: bool = True,
+) -> np.ndarray:
+    """Evaluate SDF on an (N, 3) float32 array in chunks, returning float32 (N,)."""
+    n = int(pts.shape[0])
+    if n == 0:
+        return np.empty(0, dtype=np.float32)
+
+    if n <= _EVAL_CHUNK_SIZE:
+        vals = np.asarray(sdf(pts), dtype=np.float32)
+        if vals.shape != (n,):
+            vals = vals.reshape((n,))
+        if raise_on_nonfinite and not np.all(np.isfinite(vals)):
+            raise OrganicMeshError("SDF evaluation produced non-finite (NaN/Inf) values")
+        return vals
+
+    out = np.empty(n, dtype=np.float32)
+    for s0 in range(0, n, _EVAL_CHUNK_SIZE):
+        s1 = min(n, s0 + _EVAL_CHUNK_SIZE)
+        chunk = np.asarray(sdf(pts[s0:s1]), dtype=np.float32)
+        if chunk.shape != (s1 - s0,):
+            chunk = chunk.reshape((s1 - s0,))
+        if raise_on_nonfinite and not np.all(np.isfinite(chunk)):
+            raise OrganicMeshError("SDF evaluation produced non-finite (NaN/Inf) values")
+        out[s0:s1] = chunk
+    return out
+
+
+def _evaluate_padded_grid_dense(
     sdf: SDF3,
     bmin: np.ndarray,
     bmax: np.ndarray,
     dims: np.ndarray,
-) -> np.ndarray:
+) -> tuple[np.ndarray, int]:
     nx, ny, nz = int(dims[0]), int(dims[1]), int(dims[2])
-    xs = np.linspace(bmin[0], bmax[0], nx, dtype=np.float64)
-    ys = np.linspace(bmin[1], bmax[1], ny, dtype=np.float64)
-    zs = np.linspace(bmin[2], bmax[2], nz, dtype=np.float64)
+    xs = np.linspace(bmin[0], bmax[0], nx, dtype=np.float64).astype(np.float32)
+    ys = np.linspace(bmin[1], bmax[1], ny, dtype=np.float64).astype(np.float32)
+    zs = np.linspace(bmin[2], bmax[2], nz, dtype=np.float64).astype(np.float32)
 
-    padded = np.full((nx + 2, ny + 2, nz + 2), 1e3, dtype=np.float32)
+    padded = np.full((nx + 2, ny + 2, nz + 2), _NARROW_BAND_SENTINEL, dtype=np.float32)
     yy, zz = np.meshgrid(ys, zs, indexing="ij")
-    yz_flat = np.column_stack((yy.ravel(), zz.ravel()))  # (ny*nz, 2)
+    yz_flat = np.column_stack((yy.ravel(), zz.ravel()))  # (ny*nz, 2) float32
     slab_pts = ny * nz
     slabs_per_batch = max(1, _EVAL_CHUNK_SIZE // max(1, slab_pts))
 
@@ -58,26 +178,319 @@ def _evaluate_padded_grid(
         bx = x1 - x0
         x_col = np.repeat(xs[x0:x1], slab_pts)
         yz_rep = np.tile(yz_flat, (bx, 1))
-        pts = np.empty((bx * slab_pts, 3), dtype=np.float64)
+        pts = np.empty((bx * slab_pts, 3), dtype=np.float32)
         pts[:, 0] = x_col
         pts[:, 1:] = yz_rep
 
-        if pts.shape[0] <= _EVAL_CHUNK_SIZE:
-            vals = np.asarray(sdf(pts), dtype=np.float64)
-        else:
-            vals = np.empty(pts.shape[0], dtype=np.float64)
-            for s0 in range(0, pts.shape[0], _EVAL_CHUNK_SIZE):
-                s1 = min(pts.shape[0], s0 + _EVAL_CHUNK_SIZE)
-                vals[s0:s1] = sdf(pts[s0:s1])
+        vals = _eval_sdf_chunked_f32(sdf, pts)
+        padded[1 + x0 : 1 + x1, 1:-1, 1:-1] = vals.reshape((bx, ny, nz))
 
-        if not np.all(np.isfinite(vals)):
-            raise OrganicMeshError("SDF evaluation produced non-finite (NaN/Inf) values")
+    return padded, nx * ny * nz
 
-        padded[1 + x0 : 1 + x1, 1:-1, 1:-1] = vals.reshape((bx, ny, nz)).astype(
-            np.float32
-        )
 
+def _evaluate_padded_grid(
+    sdf: SDF3,
+    bmin: np.ndarray,
+    bmax: np.ndarray,
+    dims: np.ndarray,
+) -> np.ndarray:
+    padded, _ = _evaluate_padded_grid_dense(sdf, bmin, bmax, dims)
     return padded
+
+
+def _evaluate_padded_grid_narrow_band(
+    sdf: SDF3,
+    bmin: np.ndarray,
+    bmax: np.ndarray,
+    dims: np.ndarray,
+    spacing: np.ndarray,
+) -> tuple[np.ndarray, int, bool]:
+    """Two-stage B=4 coarse-to-fine float32 narrow-band grid evaluator.
+
+    Returns (padded_grid_f32, eval_points, narrow_band_used).
+    """
+    nx, ny, nz = int(dims[0]), int(dims[1]), int(dims[2])
+    total_voxels = nx * ny * nz
+    if total_voxels < _NARROW_BAND_MIN_VOXELS:
+        padded, n_eval = _evaluate_padded_grid_dense(sdf, bmin, bmax, dims)
+        return padded, n_eval, False
+
+    xs = np.linspace(bmin[0], bmax[0], nx, dtype=np.float64).astype(np.float32)
+    ys = np.linspace(bmin[1], bmax[1], ny, dtype=np.float64).astype(np.float32)
+    zs = np.linspace(bmin[2], bmax[2], nz, dtype=np.float64).astype(np.float32)
+
+    B = _NARROW_BAND_BLOCK_SIZE
+    cx = np.unique(np.append(np.arange(0, nx, B, dtype=np.int64), nx - 1))
+    cy = np.unique(np.append(np.arange(0, ny, B, dtype=np.int64), ny - 1))
+    cz = np.unique(np.append(np.arange(0, nz, B, dtype=np.int64), nz - 1))
+
+    ncx, ncy, ncz = int(cx.size), int(cy.size), int(cz.size)
+    cxs, cys, czs = xs[cx], ys[cy], zs[cz]
+
+    # Stage 1: Coarse corner grid evaluation
+    cgx, cgy, cgz = np.meshgrid(cxs, cys, czs, indexing="ij")
+    coarse_pts = np.empty((ncx * ncy * ncz, 3), dtype=np.float32)
+    coarse_pts[:, 0] = cgx.ravel()
+    coarse_pts[:, 1] = cgy.ravel()
+    coarse_pts[:, 2] = cgz.ravel()
+    coarse_vals = _eval_sdf_chunked_f32(sdf, coarse_pts).reshape((ncx, ncy, ncz))
+    eval_points = int(coarse_pts.shape[0])
+
+    # Classify coarse blocks (nbx, nby, nbz) from their 8 corner values
+    c000 = coarse_vals[:-1, :-1, :-1]
+    c001 = coarse_vals[:-1, :-1, 1:]
+    c010 = coarse_vals[:-1, 1:, :-1]
+    c011 = coarse_vals[:-1, 1:, 1:]
+    c100 = coarse_vals[1:, :-1, :-1]
+    c101 = coarse_vals[1:, :-1, 1:]
+    c110 = coarse_vals[1:, 1:, :-1]
+    c111 = coarse_vals[1:, 1:, 1:]
+
+    c_min = np.minimum(
+        np.minimum(np.minimum(c000, c001), np.minimum(c010, c011)),
+        np.minimum(np.minimum(c100, c101), np.minimum(c110, c111)),
+    )
+    c_max = np.maximum(
+        np.maximum(np.maximum(c000, c001), np.maximum(c010, c011)),
+        np.maximum(np.maximum(c100, c101), np.maximum(c110, c111)),
+    )
+    c_min_abs = np.minimum(
+        np.minimum(
+            np.minimum(np.abs(c000), np.abs(c001)),
+            np.minimum(np.abs(c010), np.abs(c011)),
+        ),
+        np.minimum(
+            np.minimum(np.abs(c100), np.abs(c101)),
+            np.minimum(np.abs(c110), np.abs(c111)),
+        ),
+    )
+
+    c_mean_abs = np.abs(
+        (c000 + c001 + c010 + c011 + c100 + c101 + c110 + c111) * np.float32(0.125)
+    )
+
+    coarse_step = B * spacing
+    block_diag = float(np.linalg.norm(coarse_step))
+    # Any point inside a block is <= 0.5 * block_diag from the center and <= 0.65 * block_diag
+    # on average from the 8 corners. Using 0.75 * block_diag on the block mean (boosted by the
+    # observed local Lipschitz factor (c_max - c_min) / block_diag) plus a 0.25 * block_diag
+    # corner proximity guard catches thin/non-Lipschitz features while pruning empty space tightly.
+    local_lip = np.maximum(
+        np.float32(1.0),
+        (c_max - c_min) / np.float32(max(block_diag, 1e-6)),
+    )
+    band_margin = np.float32(0.75 * block_diag) * local_lip
+    corner_margin = np.float32(0.25 * block_diag)
+
+    block_active = (
+        ((c_min <= 0.0) & (c_max >= 0.0))
+        | (c_mean_abs <= band_margin)
+        | (c_min_abs <= corner_margin)
+    )
+
+    # Boundary blocks that reach interior (< 0) transition against the +1e3 outer halo
+    boundary_mask = np.zeros_like(block_active)
+    boundary_mask[0, :, :] = True
+    boundary_mask[-1, :, :] = True
+    boundary_mask[:, 0, :] = True
+    boundary_mask[:, -1, :] = True
+    boundary_mask[:, :, 0] = True
+    boundary_mask[:, :, -1] = True
+    block_active |= boundary_mask & (c_min < 0.0)
+
+    # Small-feature safety: when sdf.bounds is finite and valid, activate coarse blocks
+    # overlapping sdf.bounds if the shape is small compared to coarse cells or no blocks
+    # were activated by coarse corners.
+    sb = sdf.bounds
+    if sb is not None and sb.is_valid:
+        shape_size = np.asarray(sb.size, dtype=np.float64)
+        if bool(np.any(shape_size < 2.5 * coarse_step)) or not bool(np.any(block_active)):
+            ox = (cxs[1:] >= sb.bmin[0] - spacing[0]) & (
+                cxs[:-1] <= sb.bmax[0] + spacing[0]
+            )
+            oy = (cys[1:] >= sb.bmin[1] - spacing[1]) & (
+                cys[:-1] <= sb.bmax[1] + spacing[1]
+            )
+            oz = (czs[1:] >= sb.bmin[2] - spacing[2]) & (
+                czs[:-1] <= sb.bmax[2] + spacing[2]
+            )
+            if bool(np.any(ox) and np.any(oy) and np.any(oz)):
+                block_active |= ox[:, None, None] & oy[None, :, None] & oz[None, None, :]
+
+    # If still zero active blocks, skip dense fallback only when conservative finite bounds
+    # are provably disjoint from eval_bounds and all coarse corners are positive; otherwise
+    # fall back to dense evaluation before concluding empty.
+    if not bool(np.any(block_active)):
+        if (
+            sb is not None
+            and sb.is_valid
+            and bool(np.all(c_min > 0.0))
+            and any(
+                sb.bmax[i] < float(bmin[i]) - float(spacing[i])
+                or sb.bmin[i] > float(bmax[i]) + float(spacing[i])
+                for i in range(3)
+            )
+        ):
+            padded = np.full(
+                (nx + 2, ny + 2, nz + 2), _NARROW_BAND_SENTINEL, dtype=np.float32
+            )
+            return padded, eval_points, True
+        padded, dense_eval = _evaluate_padded_grid_dense(sdf, bmin, bmax, dims)
+        return padded, eval_points + dense_eval, False
+
+    if bool(np.all(block_active)):
+        padded, dense_eval = _evaluate_padded_grid_dense(sdf, bmin, bmax, dims)
+        return padded, eval_points + dense_eval, True
+
+    nbx, nby, nbz = ncx - 1, ncy - 1, ncz - 1
+    bx_of_x = np.minimum(np.arange(nx, dtype=np.int64) // B, nbx - 1)
+    by_of_y = np.minimum(np.arange(ny, dtype=np.int64) // B, nby - 1)
+    bz_of_z = np.minimum(np.arange(nz, dtype=np.int64) // B, nbz - 1)
+
+    # Stage 2: Fill inactive blocks with signed coarse polarity, evaluate active blocks finely
+    padded = np.full((nx + 2, ny + 2, nz + 2), _NARROW_BAND_SENTINEL, dtype=np.float32)
+    grid_interior = padded[1:-1, 1:-1, 1:-1]
+
+    block_sentinel = np.where(
+        c_max < 0.0, -_NARROW_BAND_SENTINEL, _NARROW_BAND_SENTINEL
+    )
+    grid_interior[:, :, :] = block_sentinel[
+        bx_of_x[:, None, None], by_of_y[None, :, None], bz_of_z[None, None, :]
+    ]
+
+    fine_active = block_active[
+        bx_of_x[:, None, None], by_of_y[None, :, None], bz_of_z[None, None, :]
+    ]
+    # Include the upper shared boundary voxel (+1 along X, Y, Z) of every active block
+    # so every Marching Cubes cell inside an active block has 8 exact SDF corners.
+    fine_active[1:, :, :] = np.logical_or(fine_active[1:, :, :], fine_active[:-1, :, :])
+    fine_active[:, 1:, :] = np.logical_or(fine_active[:, 1:, :], fine_active[:, :-1, :])
+    fine_active[:, :, 1:] = np.logical_or(fine_active[:, :, 1:], fine_active[:, :, :-1])
+
+    ix, iy, iz = np.nonzero(fine_active)
+    n_active = int(ix.size)
+    eval_points += n_active
+
+    for s0 in range(0, n_active, _EVAL_CHUNK_SIZE):
+        s1 = min(n_active, s0 + _EVAL_CHUNK_SIZE)
+        pts = np.empty((s1 - s0, 3), dtype=np.float32)
+        pts[:, 0] = xs[ix[s0:s1]]
+        pts[:, 1] = ys[iy[s0:s1]]
+        pts[:, 2] = zs[iz[s0:s1]]
+        vals = _eval_sdf_chunked_f32(sdf, pts)
+        grid_interior[ix[s0:s1], iy[s0:s1], iz[s0:s1]] = vals
+
+    return padded, eval_points, True
+
+
+def _project_vertices_to_zero_level_set(
+    sdf: SDF3,
+    verts_mm: np.ndarray,
+    spacing: np.ndarray,
+    steps: int,
+    *,
+    freeze_mask: np.ndarray | None = None,
+) -> np.ndarray:
+    """Damped Newton gradient projection of surface vertices onto f(v) = 0."""
+    n_steps = int(steps)
+    if n_steps <= 0 or verts_mm.shape[0] == 0:
+        return verts_mm
+
+    min_spacing = float(np.min(spacing))
+    h = np.float32(max(0.25 * min_spacing, 1e-4))
+    max_disp = 0.45 * min_spacing
+    inv_2h = 0.5 / float(h)
+
+    v = np.ascontiguousarray(verts_mm, dtype=np.float32)
+    f = _eval_sdf_chunked_f32(sdf, v, raise_on_nonfinite=False)
+
+    movable = np.isfinite(f)
+    if freeze_mask is not None:
+        movable &= ~freeze_mask
+
+    conv_tol = max(1e-5, 1e-4 * min_spacing)
+    for _ in range(n_steps):
+        active_idx = np.nonzero(movable & (np.abs(f) > conv_tol))[0]
+        if active_idx.size == 0:
+            break
+
+        v_act = v[active_idx]
+        f_act = f[active_idx].astype(np.float64)
+
+        p_xp = v_act.copy()
+        p_xp[:, 0] += h
+        p_xm = v_act.copy()
+        p_xm[:, 0] -= h
+        p_yp = v_act.copy()
+        p_yp[:, 1] += h
+        p_ym = v_act.copy()
+        p_ym[:, 1] -= h
+        p_zp = v_act.copy()
+        p_zp[:, 2] += h
+        p_zm = v_act.copy()
+        p_zm[:, 2] -= h
+
+        gx = (
+            _eval_sdf_chunked_f32(sdf, p_xp, raise_on_nonfinite=False).astype(np.float64)
+            - _eval_sdf_chunked_f32(sdf, p_xm, raise_on_nonfinite=False).astype(np.float64)
+        ) * inv_2h
+        gy = (
+            _eval_sdf_chunked_f32(sdf, p_yp, raise_on_nonfinite=False).astype(np.float64)
+            - _eval_sdf_chunked_f32(sdf, p_ym, raise_on_nonfinite=False).astype(np.float64)
+        ) * inv_2h
+        gz = (
+            _eval_sdf_chunked_f32(sdf, p_zp, raise_on_nonfinite=False).astype(np.float64)
+            - _eval_sdf_chunked_f32(sdf, p_zm, raise_on_nonfinite=False).astype(np.float64)
+        ) * inv_2h
+
+        g = np.column_stack((gx, gy, gz))
+        g_norm = np.linalg.norm(g, axis=1)
+        g_ok = np.isfinite(g_norm) & (g_norm > 1e-8)
+
+        safe_norm = np.where(g_ok, g_norm, 1.0)
+        step_len = np.clip(f_act / safe_norm, -max_disp, max_disp)
+        step_len = np.where(g_ok, step_len, 0.0)
+        delta = (step_len / safe_norm)[:, None] * g
+
+        v_cand = (v_act.astype(np.float64) - delta).astype(np.float32)
+        f_cand = _eval_sdf_chunked_f32(sdf, v_cand, raise_on_nonfinite=False)
+
+        accept = (
+            g_ok
+            & np.isfinite(f_cand)
+            & np.all(np.isfinite(v_cand), axis=1)
+            & (np.abs(f_cand) < np.abs(f_act))
+        )
+        if not bool(np.any(accept)):
+            break
+
+        accepted_idx = active_idx[accept]
+        v[accepted_idx] = v_cand[accept]
+        f[accepted_idx] = f_cand[accept]
+
+    return v
+
+
+def _mesh_to_valid_manifold(
+    verts_mm: np.ndarray,
+    tris: np.ndarray,
+) -> m3d.Manifold | None:
+    try:
+        raw_mesh = m3d.Mesh(
+            vert_properties=np.ascontiguousarray(verts_mm, dtype=np.float32),
+            tri_verts=np.ascontiguousarray(tris, dtype=np.uint32),
+        )
+        merged = raw_mesh.merge()
+        candidate = m3d.Manifold(merged)
+        if (
+            candidate.status() == m3d.Error.NoError
+            and candidate.num_tri() > 0
+            and candidate.volume() > 0.0
+        ):
+            return candidate
+    except (m3d.ManifoldError, ValueError, RuntimeError):
+        return None
+    return None
 
 
 def _extract_via_level_set_fallback(
@@ -165,61 +578,83 @@ def _extract_via_level_set_fallback(
     return man
 
 
-def sdf_to_manifold(
+def _sdf_to_manifold_impl(
     sdf: SDF3,
-    bounds_min: Sequence[float],
-    bounds_max: Sequence[float],
+    bounds_min: Sequence[float] | None,
+    bounds_max: Sequence[float] | None,
     *,
-    resolution: int = 72,
-    max_resolution: int = 112,
-    clip_to_box: bool = False,
-    simplify_tol_mm: float = 0.15,
-    max_tris: int = 40_000,
-) -> m3d.Manifold:
-    """Evaluate an SDF3 on a bounded millimeter grid and extract a watertight Manifold."""
+    resolution: int,
+    max_resolution: int,
+    clip_to_box: bool,
+    simplify_tol_mm: float,
+    max_tris: int,
+    narrow_band: bool,
+    project_steps: int,
+    auto_pad_mm: float,
+    compute_residuals: bool,
+) -> tuple[m3d.Manifold, dict[str, Any]]:
     if not isinstance(sdf, SDF3):
         raise OrganicMeshError(f"Expected SDF3, got {type(sdf).__name__}")
-
-    bmin = np.asarray(bounds_min, dtype=np.float64)
-    bmax = np.asarray(bounds_max, dtype=np.float64)
-    if bmin.shape != (3,) or bmax.shape != (3,):
-        raise OrganicMeshError("bounds_min and bounds_max must be 3-element sequences")
-    if not (np.all(np.isfinite(bmin)) and np.all(np.isfinite(bmax))):
-        raise OrganicMeshError("bounds_min and bounds_max must be finite")
-    ext = bmax - bmin
-    if np.any(ext <= 0.0):
+    if int(project_steps) < 0:
         raise OrganicMeshError(
-            f"bounds_max must be strictly greater than bounds_min on all axes, got ext={ext.tolist()}"
+            f"project_steps must be >= 0, got {project_steps!r}"
         )
 
+    bmin, bmax, ext = _resolve_eval_bounds(sdf, bounds_min, bounds_max, auto_pad_mm)
     dims, spacing, step = _compute_grid_shape(ext, resolution, max_resolution)
-    padded = _evaluate_padded_grid(sdf, bmin, bmax, dims)
+    total_voxels = int(dims[0] * dims[1] * dims[2])
+
+    t_eval_start = time.perf_counter()
+    if narrow_band:
+        padded, eval_points, narrow_band_used = _evaluate_padded_grid_narrow_band(
+            sdf, bmin, bmax, dims, spacing
+        )
+    else:
+        padded, eval_points = _evaluate_padded_grid_dense(sdf, bmin, bmax, dims)
+        narrow_band_used = False
+    eval_ms = (time.perf_counter() - t_eval_start) * 1000.0
 
     if float(np.min(padded[1:-1, 1:-1, 1:-1])) >= 0.0:
-        raise OrganicMeshError("SDF produced an empty volume inside bounds")
+        raise OrganicMeshError(_format_empty_volume_error(sdf, bmin, bmax))
+
+    t_mc_start = time.perf_counter()
+    verts = np.empty((0, 3), dtype=np.float64)
+    tris = np.empty((0, 3), dtype=np.uint32)
+    try:
+        mc_verts, mc_tris = mcubes.marching_cubes(-padded, 0.0)
+        if len(mc_verts) > 0 and len(mc_tris) > 0:
+            verts = np.asarray(mc_verts, dtype=np.float64)
+            tris = np.asarray(mc_tris, dtype=np.uint32)
+    except (ValueError, RuntimeError):
+        verts = np.empty((0, 3), dtype=np.float64)
+        tris = np.empty((0, 3), dtype=np.uint32)
+    mc_ms = (time.perf_counter() - t_mc_start) * 1000.0
 
     man: m3d.Manifold | None = None
-    try:
-        verts, tris = mcubes.marching_cubes(-padded, 0.0)
-        if len(verts) > 0 and len(tris) > 0:
-            verts_mm = bmin + (verts - 1.0) * spacing
-            raw_mesh = m3d.Mesh(
-                vert_properties=np.ascontiguousarray(verts_mm, dtype=np.float32),
-                tri_verts=np.ascontiguousarray(tris, dtype=np.uint32),
+    project_ms = 0.0
+    if verts.shape[0] > 0 and tris.shape[0] > 0:
+        verts_mm = bmin + (verts - 1.0) * spacing
+        if int(project_steps) > 0:
+            t_proj_start = time.perf_counter()
+            # Freeze artificial halo-cap vertices generated against the +1e3 outer border
+            on_halo = np.any((verts < 1.0) | (verts > dims.astype(np.float64)), axis=1)
+            proj_verts_mm = _project_vertices_to_zero_level_set(
+                sdf,
+                verts_mm,
+                spacing,
+                int(project_steps),
+                freeze_mask=on_halo,
             )
-            merged = raw_mesh.merge()
-            candidate = m3d.Manifold(merged)
-            if (
-                candidate.status() == m3d.Error.NoError
-                and candidate.num_tri() > 0
-                and candidate.volume() > 0.0
-            ):
-                man = candidate
-    except (m3d.ManifoldError, ValueError, RuntimeError):
-        man = None
+            project_ms = (time.perf_counter() - t_proj_start) * 1000.0
+            man = _mesh_to_valid_manifold(proj_verts_mm, tris)
+
+        if man is None:
+            man = _mesh_to_valid_manifold(verts_mm, tris)
 
     if man is None:
+        t_fb_start = time.perf_counter()
         man = _extract_via_level_set_fallback(padded, bmin, bmax, spacing, step)
+        mc_ms += (time.perf_counter() - t_fb_start) * 1000.0
 
     tol = float(simplify_tol_mm)
     if tol > 0.0 and man.num_tri() > 0:
@@ -272,6 +707,88 @@ def sdf_to_manifold(
     ):
         raise OrganicMeshError("Final organic manifold contains non-finite vertices")
 
+    mean_abs_residual_mm = 0.0
+    max_abs_residual_mm = 0.0
+    if compute_residuals:
+        final_verts = np.ascontiguousarray(mesh.vert_properties[:, :3], dtype=np.float32)
+        res_vals = np.abs(_eval_sdf_chunked_f32(sdf, final_verts))
+        if res_vals.size > 0:
+            mean_abs_residual_mm = float(np.mean(res_vals))
+            max_abs_residual_mm = float(np.max(res_vals))
+
+    stats: dict[str, Any] = {
+        "eval_points": int(eval_points),
+        "total_voxels": int(total_voxels),
+        "narrow_band_used": bool(narrow_band_used),
+        "eval_ms": float(eval_ms),
+        "mc_ms": float(mc_ms),
+        "project_ms": float(project_ms),
+        "mean_abs_residual_mm": float(mean_abs_residual_mm),
+        "max_abs_residual_mm": float(max_abs_residual_mm),
+    }
+    return man, stats
+
+
+def sdf_to_manifold_with_stats(
+    sdf: SDF3,
+    bounds_min: Sequence[float] | None = None,
+    bounds_max: Sequence[float] | None = None,
+    *,
+    resolution: int = 72,
+    max_resolution: int = _MAX_RESOLUTION,
+    clip_to_box: bool = False,
+    simplify_tol_mm: float = 0.15,
+    max_tris: int = 40_000,
+    narrow_band: bool = True,
+    project_steps: int = 2,
+    auto_pad_mm: float = 2.0,
+) -> tuple[m3d.Manifold, dict[str, Any]]:
+    """Evaluate an SDF3 on a bounded millimeter grid and return (Manifold, stats)."""
+    return _sdf_to_manifold_impl(
+        sdf,
+        bounds_min,
+        bounds_max,
+        resolution=resolution,
+        max_resolution=max_resolution,
+        clip_to_box=clip_to_box,
+        simplify_tol_mm=simplify_tol_mm,
+        max_tris=max_tris,
+        narrow_band=narrow_band,
+        project_steps=project_steps,
+        auto_pad_mm=auto_pad_mm,
+        compute_residuals=True,
+    )
+
+
+def sdf_to_manifold(
+    sdf: SDF3,
+    bounds_min: Sequence[float] | None = None,
+    bounds_max: Sequence[float] | None = None,
+    *,
+    resolution: int = 72,
+    max_resolution: int = _MAX_RESOLUTION,
+    clip_to_box: bool = False,
+    simplify_tol_mm: float = 0.15,
+    max_tris: int = 40_000,
+    narrow_band: bool = True,
+    project_steps: int = 2,
+    auto_pad_mm: float = 2.0,
+) -> m3d.Manifold:
+    """Evaluate an SDF3 on a bounded millimeter grid and extract a watertight Manifold."""
+    man, _ = _sdf_to_manifold_impl(
+        sdf,
+        bounds_min,
+        bounds_max,
+        resolution=resolution,
+        max_resolution=max_resolution,
+        clip_to_box=clip_to_box,
+        simplify_tol_mm=simplify_tol_mm,
+        max_tris=max_tris,
+        narrow_band=narrow_band,
+        project_steps=project_steps,
+        auto_pad_mm=auto_pad_mm,
+        compute_residuals=False,
+    )
     return man
 
 
