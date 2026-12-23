@@ -132,9 +132,9 @@ def _eval_polygon_edges_2d(
             dy = wy - ey * t
             d2 = dx * dx + dy * dy
             np.minimum(min_d2, d2, out=min_d2)
-        if slope_x is not None:
-            cross = ((ay > py) != (by > py)) & (px < ax + (py - ay) * slope_x)
-            inside ^= cross
+            if slope_x is not None:
+                cross = ((ay > py) != (by > py)) & (px < ax + (py - ay) * slope_x)
+                inside ^= cross
 
     dist = np.sqrt(min_d2)
     return np.where(inside, -dist, dist)

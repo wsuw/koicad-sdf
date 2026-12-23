@@ -66,6 +66,7 @@ _MAX_PROFILE_POINTS = 256
 _MAX_PROFILE_SAMPLES_PER_SEG = 32
 _MAX_LOFT_SECTIONS = 32
 _MAX_TIGHT_BOUNDS_RES = 32
+_MAX_TIGHT_BOUNDS_CALLS = 16
 _MAX_UNION_SHAPES = 256
 _MAX_SDF_NODES = 1_024
 _MAX_TO_MANIFOLD_CALLS = 16
@@ -79,6 +80,10 @@ _MAX_FSTRING_PARTS = 64
 _DEFAULT_TIMEOUT_S = 15.0
 
 _FORMAT_NUMBER_RE = re.compile(r"\d+")
+_BOX_IDENT_RE = re.compile(r"\bbox\b")
+_BOX_MAPPING_ATTRS: frozenset[str] = frozenset(
+    {"get", "keys", "values", "items", "__getitem__"}
+)
 
 ALLOWED_SDF_IMPORTS: frozenset[str] = frozenset({"math", "typing"})
 
@@ -1855,13 +1860,14 @@ class _SafeBounds3(_ReadOnlyProxy):
 class _SafeSDF3(_ReadOnlyProxy):
     """Read-only, non-callable proxy wrapping an SDF3 with cumulative DAG cost tracking."""
 
-    __slots__ = ("_sdf", "_cost", "_deadline")
+    __slots__ = ("_sdf", "_cost", "_deadline", "_tight_bounds_calls")
 
     def __init__(
         self,
         sdf_obj: SDF3,
         cost: int = 1,
         deadline: float | None = None,
+        tight_bounds_calls: list[int] | None = None,
     ) -> None:
         if cost > _MAX_SDF_NODES:
             raise _SandboxAbort(
@@ -1870,6 +1876,11 @@ class _SafeSDF3(_ReadOnlyProxy):
         object.__setattr__(self, "_sdf", sdf_obj)
         object.__setattr__(self, "_cost", int(cost))
         object.__setattr__(self, "_deadline", deadline)
+        object.__setattr__(
+            self,
+            "_tight_bounds_calls",
+            tight_bounds_calls if tight_bounds_calls is not None else [0],
+        )
 
     def _raw(self) -> SDF3:
         return object.__getattribute__(self, "_sdf")
@@ -1880,8 +1891,16 @@ class _SafeSDF3(_ReadOnlyProxy):
     def _get_deadline(self) -> float | None:
         return object.__getattribute__(self, "_deadline")
 
+    def _get_tight_bounds_calls(self) -> list[int]:
+        return object.__getattribute__(self, "_tight_bounds_calls")
+
     def _wrap(self, sdf_obj: SDF3, cost: int) -> _SafeSDF3:
-        return _SafeSDF3(sdf_obj, cost, deadline=self._get_deadline())
+        return _SafeSDF3(
+            sdf_obj,
+            cost,
+            deadline=self._get_deadline(),
+            tight_bounds_calls=self._get_tight_bounds_calls(),
+        )
 
     # --- Read-only Bounds Inspection ---
 
@@ -1977,6 +1996,12 @@ class _SafeSDF3(_ReadOnlyProxy):
         deadline = self._get_deadline()
         if deadline is not None and time.monotonic() > deadline:
             raise _SandboxAbort("SDF script exceeded wall-clock timeout")
+        call_counter = self._get_tight_bounds_calls()
+        call_counter[0] += 1
+        if call_counter[0] > _MAX_TIGHT_BOUNDS_CALLS:
+            raise _SandboxAbort(
+                f"tight_bounds() call count exceeds sandbox limit ({_MAX_TIGHT_BOUNDS_CALLS})"
+            )
         if isinstance(resolution, bool) or not isinstance(resolution, (int, float)):
             raise _SandboxAbort(
                 f"tight_bounds resolution must be an int, got {type(resolution).__name__}"
@@ -2211,6 +2236,7 @@ class _SafeSdfNamespace(_ReadOnlyProxy):
         "_default_project_steps",
         "_deadline",
         "_to_manifold_calls",
+        "_tight_bounds_calls",
     )
 
     def __init__(
@@ -2242,12 +2268,14 @@ class _SafeSdfNamespace(_ReadOnlyProxy):
         )
         object.__setattr__(self, "_deadline", float(deadline))
         object.__setattr__(self, "_to_manifold_calls", [0])
+        object.__setattr__(self, "_tight_bounds_calls", [0])
 
     def _wrap(self, sdf_obj: SDF3, cost: int = 1) -> _SafeSDF3:
         return _SafeSDF3(
             sdf_obj,
             cost,
             deadline=object.__getattribute__(self, "_deadline"),
+            tight_bounds_calls=object.__getattribute__(self, "_tight_bounds_calls"),
         )
 
     def sphere(
@@ -2356,7 +2384,7 @@ class _SafeSdfNamespace(_ReadOnlyProxy):
             raise _SandboxAbort(
                 f"sdf.revolve sampled profile ({edge_count} edges) exceeds sandbox limit ({_MAX_SDF_NODES})"
             )
-        cost = max(1, edge_count // 4)
+        cost = max(1, edge_count)
         return self._wrap(
             revolve(
                 pts,
@@ -2381,7 +2409,7 @@ class _SafeSdfNamespace(_ReadOnlyProxy):
             limit=_MAX_PROFILE_POINTS,
             label="sdf.extrude_polygon points_2d",
         )
-        cost = max(1, len(pts) // 4)
+        cost = max(1, len(pts))
         return self._wrap(
             extrude_polygon(
                 pts,
@@ -2419,7 +2447,7 @@ class _SafeSdfNamespace(_ReadOnlyProxy):
                     label=f"sdf.loft_sections[{idx}]['polygon']",
                 )
                 sec_copy["polygon"] = poly_pts
-                total_cost += max(1, len(poly_pts) // 4)
+                total_cost += max(1, len(poly_pts))
             else:
                 total_cost += 1
             if "offset" in sec_copy:
@@ -2736,6 +2764,42 @@ def _copy_box_dict(box_map: Mapping[str, Any]) -> dict[str, Any]:
     return copied
 
 
+def _is_missing_box_error(exc: Exception, script: str) -> bool:
+    """Return True iff *exc* is a NoneType access on ``box`` in user script source."""
+    is_box_subscript = (
+        isinstance(exc, TypeError)
+        and "'NoneType' object is not subscriptable" in str(exc)
+    )
+    is_box_mapping_attr = False
+    if (
+        isinstance(exc, AttributeError)
+        and "'NoneType' object has no attribute" in str(exc)
+    ):
+        attr_name = getattr(exc, "name", None)
+        if isinstance(attr_name, str):
+            is_box_mapping_attr = attr_name in _BOX_MAPPING_ATTRS
+        else:
+            is_box_mapping_attr = any(
+                f"'{attr}'" in str(exc) for attr in _BOX_MAPPING_ATTRS
+            )
+    if not (is_box_subscript or is_box_mapping_attr):
+        return False
+
+    tb = exc.__traceback__
+    deepest_lineno: int | None = None
+    while tb is not None:
+        if tb.tb_frame.f_code.co_filename == _SCRIPT_FILENAME:
+            deepest_lineno = tb.tb_lineno
+        tb = tb.tb_next
+
+    if deepest_lineno is None or deepest_lineno < 1:
+        return False
+    lines = script.splitlines()
+    if deepest_lineno > len(lines):
+        return False
+    return bool(_BOX_IDENT_RE.search(lines[deepest_lineno - 1]))
+
+
 def execute_sdf_script(
     script: str,
     params: Mapping[str, Any] | None = None,
@@ -2870,10 +2934,7 @@ def execute_sdf_script(
     except OrganicMeshError:
         raise
     except Exception as exc:
-        if box is None and (
-            (isinstance(exc, TypeError) and "'NoneType' object is not subscriptable" in str(exc))
-            or (isinstance(exc, AttributeError) and "'NoneType' object has no attribute" in str(exc))
-        ):
+        if box is None and _is_missing_box_error(exc, script):
             raise OrganicMeshError(
                 "SDF script attempted to index or read 'box', but box=None was provided. "
                 "Pass --box x0,y0,z0,x1,y1,z1 (or box={'min': ..., 'max': ...}) to run this script."

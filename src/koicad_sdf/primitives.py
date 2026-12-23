@@ -406,12 +406,12 @@ class SDF3:
         in_pts = pts[inside]
         raw_min = np.min(in_pts, axis=0).astype(np.float64)
         raw_max = np.max(in_pts, axis=0).astype(np.float64)
-        half_step = np.array(
-            [0.5 * (b.bmax[i] - b.bmin[i]) / max(res - 1, 1) for i in range(3)],
+        full_step = np.array(
+            [1.0 * (b.bmax[i] - b.bmin[i]) / max(res - 1, 1) for i in range(3)],
             dtype=np.float64,
         )
-        lo = np.maximum(raw_min - half_step, np.array(b.bmin, dtype=np.float64))
-        hi = np.minimum(raw_max + half_step, np.array(b.bmax, dtype=np.float64))
+        lo = np.maximum(raw_min - full_step, np.array(b.bmin, dtype=np.float64))
+        hi = np.minimum(raw_max + full_step, np.array(b.bmax, dtype=np.float64))
         return Bounds3(
             (float(lo[0]), float(lo[1]), float(lo[2])),
             (float(hi[0]), float(hi[1]), float(hi[2])),

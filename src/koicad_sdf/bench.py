@@ -51,11 +51,13 @@ def build(sdf, m3d, params, box):
 # Concise v2.0 rewrite using revolve + smooth_profile + fit_box
 V20_FLUTED_VASE_SCRIPT = """
 def build(sdf, m3d, params, box):
-    profile = [(38.0, 0.0), (63.0, 105.0), (52.0, 155.0), (28.0, 210.0), (33.0, 236.0)]
+    profile = [(38.0, 0.0), (68.0, 70.0), (64.0, 145.0), (36.0, 210.0), (44.0, 248.0)]
     vessel = sdf.revolve(profile, smooth_profile=True)
-    ribs = sdf.cylinder(7.2, 205.0, center=(56.0, 0.0, 115.0)).circular_array(10).twist(0.35)
-    hollow = sdf.revolve([(26.0, 26.0), (34.0, 110.0), (22.0, 250.0)], smooth_profile=True)
-    vase = vessel.union(ribs, k=5.0).diff(hollow, k=3.0)
+    flute = sdf.cylinder(8.5, 215.0, center=(62.0, 0.0, 116.0)).circular_array(12).twist(0.45)
+    ribs = flute.intersect(vessel.dilate(4.5), k=4.0)
+    hollow_pts = [(0.0, 14.0), (24.0, 24.0), (48.0, 75.0), (44.0, 145.0), (22.0, 210.0), (30.0, 260.0)]
+    hollow = sdf.revolve(hollow_pts, smooth_profile=True)
+    vase = vessel.union(ribs, k=4.0).diff(hollow, k=2.5)
     return vase.fit_box(box, anchor_z="min") if box else vase
 """
 
@@ -96,11 +98,13 @@ def _build_v20_fluted_vase() -> tuple[
     bool,
     Callable[[m3d.Manifold], m3d.Manifold] | None,
 ]:
-    profile = [(38.0, 0.0), (63.0, 105.0), (52.0, 155.0), (28.0, 210.0), (33.0, 236.0)]
+    profile = [(38.0, 0.0), (68.0, 70.0), (64.0, 145.0), (36.0, 210.0), (44.0, 248.0)]
     vessel = revolve(profile, smooth_profile=True)
-    ribs = cylinder(7.2, 205.0, center=(56.0, 0.0, 115.0)).circular_array(10).twist(0.35)
-    hollow = revolve([(26.0, 26.0), (34.0, 110.0), (22.0, 250.0)], smooth_profile=True)
-    vase = vessel.union(ribs, k=5.0).diff(hollow, k=3.0).fit_box(_VASE_BOX, anchor_z="min")
+    flute = cylinder(8.5, 215.0, center=(62.0, 0.0, 116.0)).circular_array(12).twist(0.45)
+    ribs = flute.intersect(vessel.dilate(4.5), k=4.0)
+    hollow_pts = [(0.0, 14.0), (24.0, 24.0), (48.0, 75.0), (44.0, 145.0), (22.0, 210.0), (30.0, 260.0)]
+    hollow = revolve(hollow_pts, smooth_profile=True)
+    vase = vessel.union(ribs, k=4.0).diff(hollow, k=2.5).fit_box(_VASE_BOX, anchor_z="min")
     return vase, _VASE_BOX["min"], _VASE_BOX["max"], True, None
 
 

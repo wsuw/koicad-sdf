@@ -340,7 +340,7 @@ def _evaluate_padded_grid_narrow_band(
 
     if bool(np.all(block_active)):
         padded, dense_eval = _evaluate_padded_grid_dense(sdf, bmin, bmax, dims)
-        return padded, eval_points + dense_eval, True
+        return padded, eval_points + dense_eval, False
 
     nbx, nby, nbz = ncx - 1, ncy - 1, ncz - 1
     bx_of_x = np.minimum(np.arange(nx, dtype=np.int64) // B, nbx - 1)

@@ -290,12 +290,15 @@ def test_tight_bounds_after_rotation() -> None:
     tb = rotated.tight_bounds(resolution=28)
     assert tb.z_min == pytest.approx(-10.0, abs=2.5)
     assert tb.z_max == pytest.approx(10.0, abs=2.5)
+    assert tb.z_min <= -10.0 + 1e-6 and tb.z_max >= 10.0 - 1e-6
     # Sphere rotated 45 deg around all axes has inflated AABB; tight_bounds shrinks it back
+    # conservatively (padded by 1.0 * step so true extents [-15, 15] remain enclosed)
     rot_s = sphere(15.0).rotate(45.0, "z").rotate(45.0, "x")
     assert rot_s.bounds is not None and rot_s.bounds.x_max > 20.0
     tb_s = rot_s.tight_bounds(resolution=24)
-    assert tb_s.x_max == pytest.approx(15.0, abs=2.5)
-    assert tb_s.x_min == pytest.approx(-15.0, abs=2.5)
+    assert tb_s.x_max >= 15.0 and tb_s.x_min <= -15.0
+    assert tb_s.x_max == pytest.approx(15.0, abs=3.0)
+    assert tb_s.x_min == pytest.approx(-15.0, abs=3.0)
 
 
 def test_primitives_preserve_float32_dtype() -> None:

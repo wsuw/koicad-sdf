@@ -13,13 +13,14 @@ __all__ = [
 
 _EXAMPLE_REVOLVED_VASE = """\
 def build(sdf, m3d, params, box):
-    profile = [(30.0, 0.0), (58.0, 75.0), (62.0, 125.0), (36.0, 195.0), (40.0, 235.0)]
+    profile = [(38.0, 0.0), (68.0, 70.0), (64.0, 145.0), (36.0, 210.0), (44.0, 248.0)]
     vessel = sdf.revolve(profile, smooth_profile=True)
-    flute = sdf.cylinder(6.0, 200.0, center=(54.0, 0.0, 118.0)).circular_array(10).twist(0.35)
-    body = vessel.union(flute, k=5.0)
-    hollow = sdf.revolve([(22.0, 16.0), (46.0, 105.0), (26.0, 245.0)], smooth_profile=True)
-    vase = body.diff(hollow, k=3.0)
-    return vase.fit_box(box, margin=1.0, anchor_z="min") if box else vase
+    flute = sdf.cylinder(8.5, 215.0, center=(62.0, 0.0, 116.0)).circular_array(12).twist(0.45)
+    ribs = flute.intersect(vessel.dilate(4.5), k=4.0)
+    hollow_pts = [(0.0, 14.0), (24.0, 24.0), (48.0, 75.0), (44.0, 145.0), (22.0, 210.0), (30.0, 260.0)]
+    hollow = sdf.revolve(hollow_pts, smooth_profile=True)
+    vase = vessel.union(ribs, k=4.0).diff(hollow, k=2.5)
+    return vase.fit_box(box, anchor_z="min") if box else vase
 """
 
 _EXAMPLE_STACK_Z = """\

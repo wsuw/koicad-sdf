@@ -319,3 +319,20 @@ def test_narrow_band_captures_unbounded_small_feature() -> None:
     assert man.volume() > 60.0
 
 
+def test_narrow_band_all_blocks_active_fallback_reports_false() -> None:
+    # A dense gyroid filling the entire low-res box activates every coarse block and
+    # falls back to dense evaluation; telemetry must report narrow_band_used=False.
+    g = gyroid(period=20.0, thickness=4.0)
+    man, stats = sdf_to_manifold_with_stats(
+        g,
+        (-20.0, -20.0, -20.0),
+        (20.0, 20.0, 20.0),
+        resolution=16,
+        clip_to_box=True,
+        narrow_band=True,
+        project_steps=0,
+    )
+    _assert_valid_manifold(man)
+    assert stats["narrow_band_used"] is False
+
+

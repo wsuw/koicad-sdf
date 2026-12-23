@@ -242,6 +242,14 @@ def test_revolve_axis_sdf_exact_and_empty_batch_dtypes() -> None:
     axis_vals = cyl(np.array([[0.0, 0.0, 40.0], [0.0, 0.0, 75.0], [0.0, 0.0, 90.0]]))
     assert axis_vals == pytest.approx([-25.0, -5.0, 10.0], abs=1e-6)
 
+    # Sub-1e-12 radial axis edges (is_axis=True) must not flip inside parity at r=0
+    eps_axis_cyl = revolve(
+        [(1e-13, 0.0), (25.0, 0.0), (25.0, 80.0), (1e-13, 80.0)],
+        close_to_axis=False,
+    )
+    eps_vals = eps_axis_cyl(np.array([[0.0, 0.0, 40.0], [0.0, 0.0, 75.0], [0.0, 0.0, 90.0]]))
+    assert eps_vals == pytest.approx([-25.0, -5.0, 10.0], abs=1e-6)
+
     ext = extrude_polygon([(0, 0), (20, 0), (20, 10), (0, 10)], height=10.0, bevel=1.0)
     lft = loft_sections([{"z": 0.0, "circle": 10.0}, {"z": 20.0, "circle": 12.0}])
     empty32 = np.empty((0, 3), dtype=np.float32)

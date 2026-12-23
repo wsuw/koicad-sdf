@@ -1274,6 +1274,37 @@ def build(sdf, m3d, params, box):
     with pytest.raises(OrganicMeshError, match="--box"):
         execute_sdf_script(needs_box_script, {}, None, resolution=24)
 
+    # Reading box.get(...) when box=None also produces the --box guidance
+    needs_box_get_script = """
+def build(sdf, m3d, params, box):
+    sx, sy, sz = box.get("size")
+    return sdf.box((sx, sy, sz))
+"""
+    with pytest.raises(OrganicMeshError, match="--box"):
+        execute_sdf_script(needs_box_get_script, {}, None, resolution=24)
+
+    # Unrelated NoneType AttributeError (e.g. gyroid().bounds is None) must NOT be misattributed to --box
+    gyroid_bounds_none_script = """
+def build(sdf, m3d, params, box):
+    _ = sdf.gyroid().bounds.z_min
+    return sdf.sphere(10.0)
+"""
+    with pytest.raises(OrganicMeshError) as exc_gyroid:
+        execute_sdf_script(gyroid_bounds_none_script, {}, None, resolution=24)
+    assert "--box" not in str(exc_gyroid.value)
+    assert "z_min" in str(exc_gyroid.value)
+
+    # Unrelated NoneType subscripting (not referencing 'box') must NOT be misattributed to --box
+    unrelated_none_sub_script = """
+def build(sdf, m3d, params, box):
+    missing = None
+    _ = missing[0]
+    return sdf.sphere(10.0)
+"""
+    with pytest.raises(OrganicMeshError) as exc_sub:
+        execute_sdf_script(unrelated_none_sub_script, {}, None, resolution=24)
+    assert "--box" not in str(exc_sub.value)
+
 
 def test_sandbox_v2_bounds_and_dos_guards() -> None:
     # 1. Mutating shape.bounds.bmin is rejected
@@ -1361,4 +1392,71 @@ def build(sdf, m3d, params, box):
 """
     with pytest.raises(SdfSandboxViolationError):
         execute_sdf_script(leak_bounds_script, {}, _DEFAULT_BOX, resolution=24)
+
+    # 9. Global _MAX_TIGHT_BOUNDS_CALLS (16) cap persists across chaining and distinct shapes
+    tight_16_ok_script = """
+def build(sdf, m3d, params, box):
+    s = sdf.sphere(15.0, center=(0.0, 0.0, 30.0))
+    for i in range(16):
+        s = s.translate((0.01, 0.0, 0.0))
+        tb = s.tight_bounds(resolution=8)
+        assert tb.is_valid
+    return s
+"""
+    man_tb16 = execute_sdf_script(tight_16_ok_script, {}, _DEFAULT_BOX, resolution=24)
+    _assert_watertight(man_tb16)
+
+    tight_17_chained_script = """
+def build(sdf, m3d, params, box):
+    s = sdf.sphere(15.0, center=(0.0, 0.0, 30.0))
+    for i in range(17):
+        s = s.translate((0.01, 0.0, 0.0))
+        _ = s.tight_bounds(resolution=8)
+    return s
+"""
+    with pytest.raises(SdfSandboxViolationError, match="tight_bounds"):
+        execute_sdf_script(tight_17_chained_script, {}, _DEFAULT_BOX, resolution=24)
+
+    tight_17_mixed_script = """
+def build(sdf, m3d, params, box):
+    s = sdf.sphere(15.0, center=(0.0, 0.0, 30.0))
+    for i in range(9):
+        _ = s.tight_bounds(resolution=8)
+    for i in range(8):
+        b = sdf.box((10.0, 10.0, 10.0)).rotate(15.0, "z")
+        _ = b.tight_bounds(resolution=8)
+    return s
+"""
+    with pytest.raises(SdfSandboxViolationError, match="tight_bounds"):
+        execute_sdf_script(tight_17_mixed_script, {}, _DEFAULT_BOX, resolution=24)
+
+    # 10. Full polygon edge cost accounting in revolve, extrude_polygon, and loft_sections
+    revolve_cost_script = """
+def build(sdf, m3d, params, box):
+    pts = [(12.0 + (i % 3), float(i)) for i in range(60)]
+    r = sdf.revolve(pts, smooth_profile=True, samples_per_seg=6)
+    return r.union(r).union(r)
+"""
+    with pytest.raises(SdfSandboxViolationError, match="expression graph cost"):
+        execute_sdf_script(revolve_cost_script, {}, _DEFAULT_BOX, resolution=24)
+
+    extrude_cost_script = """
+import math
+def build(sdf, m3d, params, box):
+    pts = [(20.0 * math.cos(2.0 * math.pi * i / 200), 20.0 * math.sin(2.0 * math.pi * i / 200)) for i in range(200)]
+    p = sdf.extrude_polygon(pts, height=10.0)
+    return sdf.union_all([p, p, p, p, p, p])
+"""
+    with pytest.raises(SdfSandboxViolationError, match="expression cost"):
+        execute_sdf_script(extrude_cost_script, {}, _DEFAULT_BOX, resolution=24)
+
+    loft_cost_script = """
+import math
+def build(sdf, m3d, params, box):
+    pts = [(15.0 * math.cos(2.0 * math.pi * i / 200), 15.0 * math.sin(2.0 * math.pi * i / 200)) for i in range(200)]
+    secs = [{"z": float(k * 10), "polygon": pts} for k in range(6)]
+    return sdf.loft_sections(secs)
+"""
+    with pytest.raises(SdfSandboxViolationError, match="expression cost"):
+        execute_sdf_script(loft_cost_script, {}, _DEFAULT_BOX, resolution=24)
 
