@@ -397,8 +397,8 @@ def transform_bounds_scale(
     factor: float | int | Sequence[float] | np.ndarray,
     center: Sequence[float] | np.ndarray = (0.0, 0.0, 0.0),
 ) -> Bounds3 | None:
-    if bounds is None:
-        return None
+    if bounds is None or not bounds.is_valid:
+        return bounds
     if isinstance(factor, (int, float)):
         sf = float(factor)
         s = (sf, sf, sf)

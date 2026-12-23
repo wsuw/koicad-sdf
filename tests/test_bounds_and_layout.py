@@ -207,7 +207,13 @@ def test_bounds_helpers_direct() -> None:
     a = Bounds3((0, 0, 0), (10, 10, 10))
     b = Bounds3((20, 0, 0), (30, 10, 10))
     assert a.is_valid
-    assert not intersect_bounds(a, b).is_valid
+    empty = intersect_bounds(a, b)
+    assert empty is not None and not empty.is_valid
+    # Scaling an empty/invalid bound must preserve is_valid is False
+    scaled_empty = transform_bounds_scale(empty, 2.0)
+    assert scaled_empty is not None and scaled_empty.is_valid is False
+    disjoint_scaled = (box(10.0) & box(10.0, center=(100.0, 0.0, 0.0))).scale(2.0)
+    assert disjoint_scaled.bounds is not None and disjoint_scaled.bounds.is_valid is False
     assert union_bounds(a, None) is None
     assert clip_bounds_slab(a, z0=2.0, z1=8.0) == Bounds3((0, 0, 2), (10, 10, 8))
     assert clip_bounds_axis_plane(a, (0, 0, 1), (0, 0, 6), keep_negative=True) == Bounds3(
