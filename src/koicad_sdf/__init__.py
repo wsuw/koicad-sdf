@@ -32,6 +32,11 @@ from .primitives import (
     torus,
     union_all,
 )
+from .profiles import (
+    extrude_polygon,
+    loft_sections,
+    revolve,
+)
 from .sandbox import (
     ALLOWED_SDF_IMPORTS,
     SUPPORTED_SDF_PRESETS,
@@ -59,9 +64,12 @@ __all__ = [
     "evaluate_sdf_preset",
     "execute_sdf_script",
     "expand_manifold_clearance",
+    "extrude_polygon",
     "gyroid",
+    "loft_sections",
     "manifold_to_arrays",
     "plane",
+    "revolve",
     "rounded_box",
     "schwarz_p",
     "sdf_to_manifold",
