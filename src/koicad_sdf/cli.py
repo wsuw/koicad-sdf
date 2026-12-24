@@ -12,11 +12,12 @@ from typing import Any
 
 import manifold3d as m3d
 
+from ._version import __version__
 from .bench import format_benchmark_table, run_benchmark
 from .docs import format_sdk_reference_markdown, get_sdk_reference
 from .exporters import export_mesh
 from .mesh_engine import OrganicMeshError
-from .sandbox import SdfSandboxViolationError, execute_sdf_script
+from .sandbox import SdfSandboxViolationError, execute_sdf_script_with_stats
 
 __all__ = ["main"]
 
@@ -60,7 +61,7 @@ def _cmd_build(args: argparse.Namespace) -> int:
 
     t0 = time.perf_counter()
     try:
-        man = execute_sdf_script(
+        man, stats = execute_sdf_script_with_stats(
             script_text,
             params=params,
             box=box,
@@ -79,7 +80,7 @@ def _cmd_build(args: argparse.Namespace) -> int:
 
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     bb = man.bounding_box()
-    summary = {
+    summary: dict[str, Any] = {
         "ok": True,
         "out": str(out_path),
         "resolution": int(args.res),
@@ -91,7 +92,15 @@ def _cmd_build(args: argparse.Namespace) -> int:
         "watertight": bool(
             man.status() == m3d.Error.NoError and man.num_tri() > 0 and man.volume() > 0.0
         ),
+        "num_components": int(stats.get("num_components", len(man.decompose()))),
+        "raw_num_components": int(stats.get("raw_num_components", stats.get("num_components", 1))),
+        "warnings": list(stats.get("warnings", [])),
     }
+    if "mean_abs_residual_mm" in stats:
+        summary["mean_abs_residual_mm"] = round(float(stats["mean_abs_residual_mm"]), 5)
+        summary["max_abs_residual_mm"] = round(float(stats["max_abs_residual_mm"]), 5)
+    if "narrow_band_used" in stats:
+        summary["narrow_band_used"] = bool(stats["narrow_band_used"])
     print(json.dumps(summary, indent=2))
     return 0
 
@@ -118,6 +127,11 @@ def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="koicad-sdf",
         description="Standalone AI-friendly semantic SDF DSL & watertight manifold3d mesh engine.",
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 

@@ -6,7 +6,7 @@ from typing import Any, Callable, Mapping, Sequence
 import numpy as np
 
 from .bounds import Bounds3
-from .primitives import SDF3, Vec3Like, _as_vec3, _catmull_rom_eval
+from .primitives import AlignSpec, SDF3, Vec3Like, _apply_align, _as_vec3, _catmull_rom_eval
 
 
 # ---------------------------------------------------------------------------
@@ -275,6 +275,7 @@ def revolve(
     smooth_profile: bool = False,
     samples_per_seg: int = 6,
     center: Vec3Like = (0.0, 0.0, 0.0),
+    align: AlignSpec = None,
 ) -> SDF3:
     """Revolve a 2D (r, z) polyline/Catmull-Rom profile around the +Z axis."""
     steps = int(samples_per_seg)
@@ -361,7 +362,7 @@ def revolve(
         (cx - r_max, cy - r_max, cz + z_min),
         (cx + r_max, cy + r_max, cz + z_max),
     )
-    return SDF3(_eval, bounds)
+    return _apply_align(SDF3(_eval, bounds), align, c64)
 
 
 def extrude_polygon(
@@ -370,6 +371,7 @@ def extrude_polygon(
     *,
     bevel: float = 0.0,
     center: Vec3Like = (0.0, 0.0, 0.0),
+    align: AlignSpec = None,
 ) -> SDF3:
     """Extrude a 2D polygon along Z (winding-invariant) with optional rounded bevel."""
     poly64 = _clean_2d_points(points_2d, name="points_2d", closed=True)
@@ -420,7 +422,7 @@ def extrude_polygon(
         (cx + x_min, cy + y_min, cz - half_h),
         (cx + x_max, cy + y_max, cz + half_h),
     )
-    return SDF3(_eval, bounds)
+    return _apply_align(SDF3(_eval, bounds), align, c64)
 
 
 # ---------------------------------------------------------------------------
@@ -590,6 +592,7 @@ def loft_sections(
     *,
     interp: str = "catmull_rom",
     center: Vec3Like = (0.0, 0.0, 0.0),
+    align: AlignSpec = None,
 ) -> SDF3:
     """Frame-first loft between 2+ horizontal Z cross-sections."""
     interp_mode = str(interp).strip().lower()
@@ -794,4 +797,4 @@ def loft_sections(
         (cx + b_x_min, cy + b_y_min, cz + z_0),
         (cx + b_x_max, cy + b_y_max, cz + z_last),
     )
-    return SDF3(_eval, bounds)
+    return _apply_align(SDF3(_eval, bounds), align, c64)

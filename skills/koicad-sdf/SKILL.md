@@ -1,11 +1,11 @@
 ---
 name: koicad-sdf
-description: Author, verify, export, and benchmark watertight parametric organic 3D models using the standalone koicad-sdf v2.0 semantic SDF + manifold3d engine (zero Blender/OCCT/GPU required).
+description: Author, verify, export, and benchmark watertight parametric organic 3D models using the standalone koicad-sdf v2.1 semantic SDF + manifold3d engine (zero Blender/OCCT/GPU required).
 ---
 
 # `koicad-sdf` Standalone Agent Playbook
 
-Use this skill when building standalone organic, sculptural, lattice, or curved parametric 3D models (`.glb`, `.stl`, `.obj`) with `koicad-sdf` v2.0 — or when authoring `sdf_organic` sockets inside KOICAD.
+Use this skill when building standalone organic, sculptural, lattice, or curved parametric 3D models (`.glb`, `.stl`, `.obj`) with `koicad-sdf` v2.1 — or when authoring `sdf_organic` sockets inside KOICAD.
 
 ## 1. Workflow
 
@@ -21,11 +21,10 @@ Use this skill when building standalone organic, sculptural, lattice, or curved 
      - `sdf.revolve(profile_rz, close_to_axis=True|False, smooth_profile=True)`
      - `sdf.extrude_polygon(points_2d, height, bevel=...)`
      - `sdf.loft_sections(sections, interp="catmull_rom")`
-   - Prefer **declarative spatial layout** over manual center arithmetic:
-     - `sdf.stack_z(shapes, overlap=..., k=..., z0=0.0)`
-     - `.sit_on(other, overlap=...)`, `.align(x=..., y=..., z=...)`, `.center_xy()`, `.fit_box(box, anchor_z="min")`
-   - Combine **SDF organic body + `m3d.Manifold` crisp cuts** for sharp holes/slots:
-     `body = sdf.to_manifold(shape, resolution=96); return body - m3d.Manifold.cylinder(...)`
+   - Prefer **declarative `build123d`-style assembly** over manual center arithmetic:
+     - `with sdf.Part(k=4.0) as p:` with nested `p.on_face(target, "top"|"bottom")`, `p.polar(r, n)`, `p.grid(...)`, and unified `p.sub(sdf.exact_cylinder(...))` (return `p` directly)
+     - `.hollow(wall, open_top=True, ...)` + `.perforate(sdf.gyroid(...), z=(z0, z1))` for hollow coral/lattice shells
+     - `sdf.stack(shapes, axis="z", overlap=..., k=...)`, `.sit_on(...)`, `.attach_to(...)`, `.align(...)`, `.fit_box(box, anchor_z="min")`
    - Keep hollow vessel walls `>= max(6.0 mm, 2.5 * voxel_step)` and hug decorative ribs to the vessel via `flute.intersect(vessel.dilate(4.5), k=4.0)`.
    - Guard optional `box`: `return shape.fit_box(box, anchor_z="min") if box else shape`.
 3. **Build & verify**:

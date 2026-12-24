@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
+import itertools
 import math
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Iterator, Mapping, Sequence
 
+import manifold3d as m3d
 import numpy as np
 
 from .bounds import (
@@ -28,6 +32,69 @@ from .bounds import (
 
 Vec3Like = Sequence[float] | np.ndarray
 ScalarOrVec3 = float | int | Sequence[float] | np.ndarray
+AlignSpec = str | Sequence[str | None] | None
+
+
+class Align:
+    """build123d-compatible alignment constants ('min', 'center', 'max')."""
+
+    MIN: str = "min"
+    CENTER: str = "center"
+    MAX: str = "max"
+
+
+def _normalize_align(align: AlignSpec) -> tuple[str | None, str | None, str | None] | None:
+    if align is None:
+        return None
+    if isinstance(align, str):
+        a = align.strip().lower()
+        return (a, a, a)
+    seq = tuple(align)
+    if len(seq) != 3:
+        raise ValueError(f"align must be a string or 3-tuple of ('min'|'center'|'max'|None), got {align!r}")
+    return (
+        None if seq[0] is None else str(seq[0]).strip().lower(),
+        None if seq[1] is None else str(seq[1]).strip().lower(),
+        None if seq[2] is None else str(seq[2]).strip().lower(),
+    )
+
+
+def _apply_align(shape: SDF3, align: AlignSpec, to: Vec3Like) -> SDF3:
+    norm = _normalize_align(align)
+    if norm is None:
+        return shape
+    return shape.align(x=norm[0], y=norm[1], z=norm[2], to=to)
+
+
+_SIDE_MAP: dict[str, tuple[int, int]] = {
+    "+x": (0, 1),
+    "x+": (0, 1),
+    "right": (0, 1),
+    "-x": (0, -1),
+    "x-": (0, -1),
+    "left": (0, -1),
+    "+y": (1, 1),
+    "y+": (1, 1),
+    "back": (1, 1),
+    "-y": (1, -1),
+    "y-": (1, -1),
+    "front": (1, -1),
+    "+z": (2, 1),
+    "z+": (2, 1),
+    "top": (2, 1),
+    "-z": (2, -1),
+    "z-": (2, -1),
+    "bottom": (2, -1),
+}
+
+
+def _parse_side(side: str) -> tuple[int, int]:
+    key = str(side).strip().lower()
+    if key not in _SIDE_MAP:
+        raise ValueError(
+            f"side must be one of '+x','-x','+y','-y','+z','-z','top','bottom','left','right','front','back', got {side!r}"
+        )
+    return _SIDE_MAP[key]
 
 
 def _as_vec3(v: Vec3Like, *, name: str = "vector") -> np.ndarray:
@@ -207,6 +274,49 @@ def _reflect_axis_clip(
     return None
 
 
+_EVAL_MEMO: ContextVar[dict[tuple[int, int], tuple[np.ndarray, np.ndarray]] | None] = (
+    ContextVar("_koicad_sdf_eval_memo", default=None)
+)
+_NEXT_NODE_ID = itertools.count(1)
+
+
+@contextmanager
+def eval_memo_context() -> Iterator[None]:
+    """Enable per-call DAG subexpression memoization for shared SDF3 graphs."""
+    token = _EVAL_MEMO.set({})
+    try:
+        yield
+    finally:
+        _EVAL_MEMO.reset(token)
+
+
+def _exceeds_polar_sector(
+    bounds: Bounds3 | None,
+    n: int,
+    cx: float,
+    cy: float,
+) -> bool:
+    """Return True if *bounds* extends outside the fundamental polar fold wedge [-pi/n, +pi/n]."""
+    if bounds is None or not bounds.is_valid:
+        return False
+    half_sector = math.pi / n
+    if bounds.x_min < cx - 1e-9:
+        return True
+    if n >= 3 and bounds.x_min <= cx + 1e-9 and (
+        bounds.y_min < cy - 1e-9 or bounds.y_max > cy + 1e-9
+    ):
+        return True
+    for x in (bounds.x_min, bounds.x_max):
+        for y in (bounds.y_min, bounds.y_max):
+            dx = x - cx
+            dy = y - cy
+            if math.hypot(dx, dy) <= 1e-9:
+                continue
+            if abs(math.atan2(dy, dx)) > half_sector - 1e-6:
+                return True
+    return False
+
+
 class SDF3:
     """Vectorized 3D Signed Distance Field in millimeters (+Z up, negative inside)."""
 
@@ -219,7 +329,21 @@ class SDF3:
         *,
         _axis_clip: tuple[Any, ...] | None = None,
     ) -> None:
-        self._fn = fn
+        node_id = next(_NEXT_NODE_ID)
+
+        def _memoized(p: np.ndarray) -> np.ndarray:
+            memo = _EVAL_MEMO.get()
+            if memo is None:
+                return fn(p)
+            key = (node_id, id(p))
+            hit = memo.get(key)
+            if hit is not None and hit[0] is p:
+                return hit[1]
+            res = fn(p)
+            memo[key] = (p, res)
+            return res
+
+        self._fn = _memoized
         self._bounds = bounds
         self._axis_clip = _axis_clip
 
@@ -258,6 +382,22 @@ class SDF3:
         return self._require_bounds("read center").center
 
     @property
+    def x_min(self) -> float:
+        return self._require_bounds("read x_min").x_min
+
+    @property
+    def x_max(self) -> float:
+        return self._require_bounds("read x_max").x_max
+
+    @property
+    def y_min(self) -> float:
+        return self._require_bounds("read y_min").y_min
+
+    @property
+    def y_max(self) -> float:
+        return self._require_bounds("read y_max").y_max
+
+    @property
     def z_min(self) -> float:
         return self._require_bounds("read z_min").z_min
 
@@ -265,7 +405,229 @@ class SDF3:
     def z_max(self) -> float:
         return self._require_bounds("read z_max").z_max
 
+    def face_center(self, side: str) -> tuple[float, float, float]:
+        """Return the (x, y, z) center of one bounding face ('top','bottom','+x','-x','+y','-y',...)."""
+        b = self._require_bounds("read face_center")
+        axis_idx, sign = _parse_side(side)
+        c = list(b.center)
+        c[axis_idx] = b.bmax[axis_idx] if sign > 0 else b.bmin[axis_idx]
+        return (float(c[0]), float(c[1]), float(c[2]))
+
     # --- Declarative Spatial Layout ---
+
+    def move(
+        self,
+        dx: float | Vec3Like,
+        dy: float = 0.0,
+        dz: float = 0.0,
+    ) -> SDF3:
+        """Translate by (dx, dy, dz) or a 3-vector delta."""
+        if isinstance(dx, (int, float)) and not isinstance(dx, bool):
+            return self.translate((float(dx), float(dy), float(dz)))
+        return self.translate(dx)
+
+    def at(
+        self,
+        x: float | Vec3Like,
+        y: float = 0.0,
+        z: float = 0.0,
+    ) -> SDF3:
+        """Move this bounded shape so its bounding-box center lands at (x, y, z)."""
+        if isinstance(x, (int, float)) and not isinstance(x, bool):
+            target = (float(x), float(y), float(z))
+        else:
+            t = _as_vec3(x, name="target")
+            target = (float(t[0]), float(t[1]), float(t[2]))
+        return self.align(x="center", y="center", z="center", to=target)
+
+    def rx(self, angle_deg: float, center: Vec3Like = (0.0, 0.0, 0.0)) -> SDF3:
+        return self.rotate(angle_deg, axis="x", center=center)
+
+    def ry(self, angle_deg: float, center: Vec3Like = (0.0, 0.0, 0.0)) -> SDF3:
+        return self.rotate(angle_deg, axis="y", center=center)
+
+    def rz(self, angle_deg: float, center: Vec3Like = (0.0, 0.0, 0.0)) -> SDF3:
+        return self.rotate(angle_deg, axis="z", center=center)
+
+    def attach_to(
+        self,
+        target: SDF3,
+        side: str = "+z",
+        *,
+        overlap: float = 0.0,
+        align: str | None = "center",
+    ) -> SDF3:
+        """Attach this shape flush against one face of *target* with optional overlap."""
+        b = self._require_bounds("attach_to")
+        if not isinstance(target, SDF3):
+            raise TypeError(f"attach_to target must be SDF3, got {type(target).__name__}")
+        tb = target._require_bounds("attach_to target")
+        axis_idx, sign = _parse_side(side)
+        ov = float(overlap)
+        if not math.isfinite(ov):
+            raise ValueError(f"attach_to overlap must be finite, got {overlap!r}")
+
+        modes: list[str | None] = [None, None, None]
+        to_pt = list(tb.center)
+
+        if align is not None:
+            al = str(align).strip().lower()
+            if al not in ("min", "center", "max"):
+                raise ValueError(f"attach_to align must be 'min', 'center', 'max', or None, got {align!r}")
+            for i in range(3):
+                if i != axis_idx:
+                    modes[i] = al
+                    if al == "min":
+                        to_pt[i] = tb.bmin[i]
+                    elif al == "max":
+                        to_pt[i] = tb.bmax[i]
+                    else:
+                        to_pt[i] = tb.center[i]
+
+        if sign > 0:
+            modes[axis_idx] = "min"
+            to_pt[axis_idx] = tb.bmax[axis_idx] - ov
+        else:
+            modes[axis_idx] = "max"
+            to_pt[axis_idx] = tb.bmin[axis_idx] + ov
+
+        # Ensure bounds validity check is satisfied
+        _ = b
+        return self.align(x=modes[0], y=modes[1], z=modes[2], to=(to_pt[0], to_pt[1], to_pt[2]))
+
+    def clip(
+        self,
+        *,
+        x_min: float | None = None,
+        x_max: float | None = None,
+        y_min: float | None = None,
+        y_max: float | None = None,
+        z_min: float | None = None,
+        z_max: float | None = None,
+        k: float = 0.0,
+    ) -> SDF3:
+        """Clip this shape to an axis-aligned half-space or slab without plane-normal sign guesswork."""
+        cutter = slab(x0=x_min, x1=x_max, y0=y_min, y1=y_max, z0=z_min, z1=z_max)
+        return self.intersect(cutter, k=float(k))
+
+    def flat_bottom(self, z: float = 0.0, *, k: float = 0.0) -> SDF3:
+        """Trim everything below Z = *z* to create a flat bottom seating plane."""
+        return self.clip(z_min=float(z), k=float(k))
+
+    def flat_top(self, z: float, *, k: float = 0.0) -> SDF3:
+        """Trim everything above Z = *z* to create a flat top plane."""
+        return self.clip(z_max=float(z), k=float(k))
+
+    def round_edges(self, radius: float) -> SDF3:
+        """Size-preserving morphological edge rounding (dilate then fit back to original bounds)."""
+        b = self._require_bounds("round_edges")
+        r = float(radius)
+        if not math.isfinite(r) or r < 0.0:
+            raise ValueError(f"round_edges radius must be finite and non-negative, got {radius!r}")
+        if r <= 1e-12:
+            return self
+        return self.dilate(r).fit_box(b, keep_aspect=False, anchor_z="center")
+
+    def hollow(
+        self,
+        wall: float,
+        *,
+        open_top: bool = True,
+        open_bottom: bool = False,
+        bottom_thickness: float | None = None,
+        top_thickness: float | None = None,
+        k: float = 0.0,
+    ) -> SDF3:
+        """Hollow a bounded solid inward by *wall* mm while preserving exact outer dimensions.
+
+        Supports open-top vessels (vases, bowls), open-both-ends sleeves/shades, and
+        explicit bottom/top floor thicknesses without manually writing an inner contour.
+        """
+        b = self._require_bounds("hollow")
+        w = float(wall)
+        if not math.isfinite(w) or w <= 0.0:
+            raise ValueError(f"hollow wall thickness must be finite and positive, got {wall!r}")
+        kf = float(k)
+        if not math.isfinite(kf) or kf < 0.0:
+            raise ValueError(f"hollow k must be finite and non-negative, got {k!r}")
+
+        cavity = self.erode(w)
+        if open_top:
+            top_plug = (
+                self.erode(w)
+                .translate((0.0, 0.0, w * 1.5))
+                .intersect(slab(z0=b.z_max - 2.0 * w))
+            )
+            cavity = cavity.union(top_plug, k=0.0)
+        elif top_thickness is not None:
+            tt = float(top_thickness)
+            if not math.isfinite(tt) or tt < 0.0:
+                raise ValueError(f"top_thickness must be finite and non-negative, got {top_thickness!r}")
+            cavity = cavity.intersect(slab(z1=b.z_max - tt))
+
+        if open_bottom:
+            bot_plug = (
+                self.erode(w)
+                .translate((0.0, 0.0, -w * 1.5))
+                .intersect(slab(z1=b.z_min + 2.0 * w))
+            )
+            cavity = cavity.union(bot_plug, k=0.0)
+        elif bottom_thickness is not None:
+            bt = float(bottom_thickness)
+            if not math.isfinite(bt) or bt < 0.0:
+                raise ValueError(f"bottom_thickness must be finite and non-negative, got {bottom_thickness!r}")
+            cavity = cavity.intersect(slab(z0=b.z_min + bt))
+
+        return self.diff(cavity, k=kf)
+
+    def perforate(
+        self,
+        pattern: SDF3,
+        *,
+        x: tuple[float, float] | None = None,
+        y: tuple[float, float] | None = None,
+        z: tuple[float, float] | None = None,
+        k: float = 2.0,
+        overlap: float = 2.0,
+    ) -> SDF3:
+        """Replace a bounded axis window of this shape with *pattern* (e.g. gyroid), keeping solid rims."""
+        if not isinstance(pattern, SDF3):
+            raise TypeError(f"perforate pattern must be SDF3, got {type(pattern).__name__}")
+        kf = float(k)
+        ov = float(overlap)
+        if not math.isfinite(kf) or kf < 0.0:
+            raise ValueError(f"perforate k must be finite and >= 0, got {k!r}")
+        if not math.isfinite(ov) or ov < 0.0:
+            raise ValueError(f"perforate overlap must be finite and >= 0, got {overlap!r}")
+
+        def _parse_range(rng: tuple[float, float] | None, name: str) -> tuple[float | None, float | None]:
+            if rng is None:
+                return (None, None)
+            vals = tuple(float(v) for v in rng)
+            if len(vals) != 2 or not (math.isfinite(vals[0]) and math.isfinite(vals[1])):
+                raise ValueError(f"perforate {name} must be a (min, max) pair of finite numbers, got {rng!r}")
+            if vals[1] <= vals[0]:
+                raise ValueError(f"perforate {name} max must be > min, got {rng!r}")
+            return vals
+
+        x0, x1 = _parse_range(x, "x")
+        y0, y1 = _parse_range(y, "y")
+        z0, z1 = _parse_range(z, "z")
+        if x0 is None and y0 is None and z0 is None:
+            return self.intersect(pattern, k=kf)
+
+        window = slab(x0=x0, x1=x1, y0=y0, y1=y1, z0=z0, z1=z1)
+        window_pad = slab(
+            x0=None if x0 is None else x0 - ov,
+            x1=None if x1 is None else x1 + ov,
+            y0=None if y0 is None else y0 - ov,
+            y1=None if y1 is None else y1 + ov,
+            z0=None if z0 is None else z0 - ov,
+            z1=None if z1 is None else z1 + ov,
+        )
+        solid_rims = self.diff(window, k=kf)
+        lattice_band = self.intersect(window_pad, k=kf).intersect(pattern, k=kf)
+        return solid_rims.union(lattice_band, k=kf)
 
     def align(
         self,
@@ -598,12 +960,14 @@ class SDF3:
 
     def twist(self, deg_per_mm: float) -> SDF3:
         deg = float(deg_per_mm)
-        k = math.radians(deg)
-        if abs(k) <= 1e-12:
+        k64 = math.radians(deg)
+        k32 = np.float32(k64)
+        if abs(k64) <= 1e-12:
             return self
         fn = self._fn
 
         def _eval(p: np.ndarray) -> np.ndarray:
+            k = k32 if p.dtype == np.float32 else k64
             ang = -p[:, 2] * k
             ca = np.cos(ang)
             sa = np.sin(ang)
@@ -718,29 +1082,80 @@ class SDF3:
         self,
         count: int,
         center: Sequence[float] = (0.0, 0.0),
+        *,
+        start_angle: float = 0.0,
+        mode: str = "auto",
+        k: float = 0.0,
     ) -> SDF3:
+        """Array *count* copies around Z.
+
+        In ``mode='auto'`` (default), uses fast O(1) polar folding when the shape fits
+        strictly inside ``[-pi/count, +pi/count]`` and ``k == 0``, and automatically
+        switches to exact rotated union when the shape crosses a sector seam or uses
+        smooth blending ``k > 0`` so geometry is never silently clipped.
+        """
         n = int(count)
         if n < 1:
             raise ValueError(f"circular_array count must be >= 1, got {n}")
-        if n == 1:
-            return self
         cx, cy = float(center[0]), float(center[1])
-        sector = 2.0 * math.pi / n
-        half_sector = 0.5 * sector
+        sa_deg = float(start_angle)
+        kf = float(k)
+        if not (math.isfinite(cx) and math.isfinite(cy) and math.isfinite(sa_deg) and math.isfinite(kf)):
+            raise ValueError("circular_array parameters must be finite")
+        if kf < 0.0:
+            raise ValueError(f"circular_array k must be >= 0, got {k!r}")
+
+        mode_key = str(mode).strip().lower()
+        if mode_key not in ("auto", "fold", "union"):
+            raise ValueError(f"circular_array mode must be 'auto', 'fold', or 'union', got {mode!r}")
+
+        if n == 1:
+            return self.rotate(sa_deg, axis="z", center=(cx, cy, 0.0)) if abs(sa_deg) > 1e-12 else self
+
+        use_union = (
+            mode_key == "union"
+            or kf > 0.0
+            or (mode_key == "auto" and _exceeds_polar_sector(self._bounds, n, cx, cy))
+        )
+        if use_union:
+            step_deg = 360.0 / n
+            copies = [
+                self.rotate(sa_deg + i * step_deg, axis="z", center=(cx, cy, 0.0))
+                for i in range(n)
+            ]
+            return union_all(copies, k=kf)
+
+        sector64 = 2.0 * math.pi / n
+        half64 = 0.5 * sector64
+        cx32, cy32 = np.float32(cx), np.float32(cy)
+        sector32, half32 = np.float32(sector64), np.float32(half64)
         fn = self._fn
 
         def _eval(p: np.ndarray) -> np.ndarray:
+            if p.dtype == np.float32:
+                dx = p[:, 0] - cx32
+                dy = p[:, 1] - cy32
+                r = np.hypot(dx, dy)
+                ang = np.arctan2(dy, dx)
+                folded = np.remainder(ang + half32, sector32) - half32
+                q = p.copy()
+                q[:, 0] = cx32 + r * np.cos(folded)
+                q[:, 1] = cy32 + r * np.sin(folded)
+                return fn(q)
             dx = p[:, 0] - cx
             dy = p[:, 1] - cy
             r = np.hypot(dx, dy)
             ang = np.arctan2(dy, dx)
-            folded = ((ang + half_sector) % sector) - half_sector
+            folded = ((ang + half64) % sector64) - half64
             q = p.copy()
             q[:, 0] = cx + r * np.cos(folded)
             q[:, 1] = cy + r * np.sin(folded)
             return fn(q)
 
-        return SDF3(_eval, transform_bounds_circular_array(self._bounds, n, (cx, cy)))
+        folded_sdf = SDF3(_eval, transform_bounds_circular_array(self._bounds, n, (cx, cy)))
+        if abs(sa_deg) > 1e-12:
+            return folded_sdf.rotate(sa_deg, axis="z", center=(cx, cy, 0.0))
+        return folded_sdf
 
     def noise(
         self,
@@ -783,7 +1198,12 @@ class SDF3:
 # ---------------------------------------------------------------------------
 
 
-def sphere(radius: float, center: Vec3Like = (0.0, 0.0, 0.0)) -> SDF3:
+def sphere(
+    radius: float,
+    center: Vec3Like = (0.0, 0.0, 0.0),
+    *,
+    align: AlignSpec = None,
+) -> SDF3:
     r = float(radius)
     if r <= 0.0:
         raise ValueError(f"sphere radius must be positive, got {r}")
@@ -795,10 +1215,16 @@ def sphere(radius: float, center: Vec3Like = (0.0, 0.0, 0.0)) -> SDF3:
         return np.linalg.norm(p - c, axis=-1) - r
 
     cx, cy, cz = float(c64[0]), float(c64[1]), float(c64[2])
-    return SDF3(_eval, Bounds3((cx - r, cy - r, cz - r), (cx + r, cy + r, cz + r)))
+    shape = SDF3(_eval, Bounds3((cx - r, cy - r, cz - r), (cx + r, cy + r, cz + r)))
+    return _apply_align(shape, align, c64)
 
 
-def ellipsoid(radii: Vec3Like, center: Vec3Like = (0.0, 0.0, 0.0)) -> SDF3:
+def ellipsoid(
+    radii: Vec3Like,
+    center: Vec3Like = (0.0, 0.0, 0.0),
+    *,
+    align: AlignSpec = None,
+) -> SDF3:
     r64 = _as_size3(radii, name="radii")
     c64 = _as_vec3(center, name="center")
     c32 = c64.astype(np.float32)
@@ -827,13 +1253,49 @@ def ellipsoid(radii: Vec3Like, center: Vec3Like = (0.0, 0.0, 0.0)) -> SDF3:
 
     cx, cy, cz = float(c64[0]), float(c64[1]), float(c64[2])
     rx, ry, rz = float(r64[0]), float(r64[1]), float(r64[2])
-    return SDF3(_eval, Bounds3((cx - rx, cy - ry, cz - rz), (cx + rx, cy + ry, cz + rz)))
+    shape = SDF3(_eval, Bounds3((cx - rx, cy - ry, cz - rz), (cx + rx, cy + ry, cz + rz)))
+    return _apply_align(shape, align, c64)
 
 
-def box(size: ScalarOrVec3, center: Vec3Like = (0.0, 0.0, 0.0)) -> SDF3:
-    half64 = 0.5 * _as_size3(size, name="size")
+def box(
+    size: ScalarOrVec3,
+    y_or_center: float | Vec3Like | None = None,
+    z: float | None = None,
+    *,
+    center: Vec3Like | None = None,
+    align: AlignSpec = None,
+) -> SDF3:
+    """Create an axis-aligned box.
+
+    Accepts ``box((sx, sy, sz))``, ``box(sx, sy, sz)``, or ``box(s)`` for a cube,
+    plus optional ``center=(cx, cy, cz)`` and ``align=('center','center','min')``.
+    """
+    eff_size: ScalarOrVec3 = size
+    eff_center: Vec3Like = (0.0, 0.0, 0.0) if center is None else center
+
+    if y_or_center is not None:
+        if (
+            z is not None
+            and isinstance(size, (int, float))
+            and not isinstance(size, bool)
+            and isinstance(y_or_center, (int, float))
+            and not isinstance(y_or_center, bool)
+            and isinstance(z, (int, float))
+            and not isinstance(z, bool)
+        ):
+            eff_size = (float(size), float(y_or_center), float(z))
+        elif z is None and center is None:
+            eff_center = y_or_center  # type: ignore[assignment]
+        else:
+            raise ValueError(
+                "box() accepts box(size, center=...) or box(sx, sy, sz, center=...)"
+            )
+    elif z is not None:
+        raise ValueError("box() requires both y and z when passing separate dimensions")
+
+    half64 = 0.5 * _as_size3(eff_size, name="size")
     half32 = half64.astype(np.float32)
-    c64 = _as_vec3(center, name="center")
+    c64 = _as_vec3(eff_center, name="center")
     c32 = c64.astype(np.float32)
 
     def _eval(p: np.ndarray) -> np.ndarray:
@@ -847,13 +1309,16 @@ def box(size: ScalarOrVec3, center: Vec3Like = (0.0, 0.0, 0.0)) -> SDF3:
 
     cx, cy, cz = float(c64[0]), float(c64[1]), float(c64[2])
     hx, hy, hz = float(half64[0]), float(half64[1]), float(half64[2])
-    return SDF3(_eval, Bounds3((cx - hx, cy - hy, cz - hz), (cx + hx, cy + hy, cz + hz)))
+    shape = SDF3(_eval, Bounds3((cx - hx, cy - hy, cz - hz), (cx + hx, cy + hy, cz + hz)))
+    return _apply_align(shape, align, c64)
 
 
 def rounded_box(
     size: ScalarOrVec3,
     radius: float,
     center: Vec3Like = (0.0, 0.0, 0.0),
+    *,
+    align: AlignSpec = None,
 ) -> SDF3:
     sz = _as_size3(size, name="size")
     r = float(radius)
@@ -876,13 +1341,16 @@ def rounded_box(
 
     cx, cy, cz = float(c64[0]), float(c64[1]), float(c64[2])
     hx, hy, hz = 0.5 * float(sz[0]), 0.5 * float(sz[1]), 0.5 * float(sz[2])
-    return SDF3(_eval, Bounds3((cx - hx, cy - hy, cz - hz), (cx + hx, cy + hy, cz + hz)))
+    shape = SDF3(_eval, Bounds3((cx - hx, cy - hy, cz - hz), (cx + hx, cy + hy, cz + hz)))
+    return _apply_align(shape, align, c64)
 
 
 def cylinder(
     radius: float,
     height: float,
     center: Vec3Like = (0.0, 0.0, 0.0),
+    *,
+    align: AlignSpec = None,
 ) -> SDF3:
     r = float(radius)
     h = float(height)
@@ -901,7 +1369,8 @@ def cylinder(
         return outside + inside
 
     cx, cy, cz = float(c64[0]), float(c64[1]), float(c64[2])
-    return SDF3(_eval, Bounds3((cx - r, cy - r, cz - half_h), (cx + r, cy + r, cz + half_h)))
+    shape = SDF3(_eval, Bounds3((cx - r, cy - r, cz - half_h), (cx + r, cy + r, cz + half_h)))
+    return _apply_align(shape, align, c64)
 
 
 def capped_cone(
@@ -909,6 +1378,8 @@ def capped_cone(
     radius_top: float,
     height: float,
     center: Vec3Like = (0.0, 0.0, 0.0),
+    *,
+    align: AlignSpec = None,
 ) -> SDF3:
     r1 = float(radius_bottom)
     r2 = float(radius_top)
@@ -940,7 +1411,8 @@ def capped_cone(
 
     rmax = max(r1, r2)
     cx, cy, cz = float(c64[0]), float(c64[1]), float(c64[2])
-    return SDF3(_eval, Bounds3((cx - rmax, cy - rmax, cz - hh), (cx + rmax, cy + rmax, cz + hh)))
+    shape = SDF3(_eval, Bounds3((cx - rmax, cy - rmax, cz - hh), (cx + rmax, cy + rmax, cz + hh)))
+    return _apply_align(shape, align, c64)
 
 
 def capsule(a: Vec3Like, b: Vec3Like, radius: float) -> SDF3:
@@ -1029,6 +1501,8 @@ def torus(
     major_radius: float,
     minor_radius: float,
     center: Vec3Like = (0.0, 0.0, 0.0),
+    *,
+    align: AlignSpec = None,
 ) -> SDF3:
     r_maj = float(major_radius)
     r_min = float(minor_radius)
@@ -1044,7 +1518,8 @@ def torus(
 
     r_xy = r_maj + r_min
     cx, cy, cz = float(c64[0]), float(c64[1]), float(c64[2])
-    return SDF3(_eval, Bounds3((cx - r_xy, cy - r_xy, cz - r_min), (cx + r_xy, cy + r_xy, cz + r_min)))
+    shape = SDF3(_eval, Bounds3((cx - r_xy, cy - r_xy, cz - r_min), (cx + r_xy, cy + r_xy, cz + r_min)))
+    return _apply_align(shape, align, c64)
 
 
 def plane(
@@ -1317,6 +1792,58 @@ def union_all(shapes: Sequence[SDF3], k: float = 0.0) -> SDF3:
     return items[0]
 
 
+def stack(
+    shapes: Sequence[SDF3],
+    *,
+    axis: str = "z",
+    overlap: float = 0.0,
+    k: float = 0.0,
+    start: float = 0.0,
+    align_other: str | None = "center",
+) -> SDF3:
+    """Declaratively stack bounded SDF3 shapes along 'x', 'y', or 'z'."""
+    items = list(shapes)
+    if not items:
+        raise ValueError("stack requires at least one SDF3 shape")
+    idx = _axis_index(axis)
+    side = ("+x", "+y", "+z")[idx]
+    for i, shape in enumerate(items):
+        if not isinstance(shape, SDF3):
+            raise TypeError(f"stack item {i} must be SDF3, got {type(shape).__name__}")
+        shape._require_bounds(f"stack item {i}")
+
+    ov = float(overlap)
+    kf = float(k)
+    s0 = float(start)
+    if not (math.isfinite(ov) and math.isfinite(kf) and math.isfinite(s0)):
+        raise ValueError("stack overlap, k, and start must be finite")
+
+    first = items[0]
+    modes: list[str | None] = [None, None, None]
+    to_pt = [0.0, 0.0, 0.0]
+    modes[idx] = "min"
+    to_pt[idx] = s0
+    if align_other is not None:
+        al = str(align_other).strip().lower()
+        if al not in ("min", "center", "max"):
+            raise ValueError(
+                f"stack align_other must be 'min', 'center', 'max', or None, got {align_other!r}"
+            )
+        for j in range(3):
+            if j != idx:
+                modes[j] = al
+    placed_first = first.align(x=modes[0], y=modes[1], z=modes[2], to=(to_pt[0], to_pt[1], to_pt[2]))
+
+    placed: list[SDF3] = [placed_first]
+    prev = placed_first
+    for shape in items[1:]:
+        cur = shape.attach_to(prev, side=side, overlap=ov, align=align_other)
+        placed.append(cur)
+        prev = cur
+
+    return union_all(placed, k=kf)
+
+
 def stack_z(
     shapes: Sequence[SDF3],
     *,
@@ -1326,35 +1853,575 @@ def stack_z(
     center_xy: bool = True,
 ) -> SDF3:
     """Declaratively stack bounded SDF3 shapes bottom-to-top along +Z."""
-    items = list(shapes)
-    if not items:
-        raise ValueError("stack_z requires at least one SDF3 shape")
-    for idx, shape in enumerate(items):
-        if not isinstance(shape, SDF3):
-            raise TypeError(
-                f"stack_z item {idx} must be SDF3, got {type(shape).__name__}"
+    return stack(
+        shapes,
+        axis="z",
+        overlap=overlap,
+        k=k,
+        start=z0,
+        align_other="center" if center_xy else None,
+    )
+
+
+# ---------------------------------------------------------------------------
+# build123d-Style Pos / Rot Transform Algebra & Declarative Part Builder
+# ---------------------------------------------------------------------------
+
+
+class Transform:
+    """Composable right-to-left rigid transform (``Pos(x, y, z) * Rot(rx, ry, rz) * shape``)."""
+
+    __slots__ = ("_ops",)
+
+    def __init__(self, ops: Sequence[tuple[str, Any]]) -> None:
+        self._ops = tuple(ops)
+
+    def apply(self, shape: Any) -> Any:
+        if isinstance(shape, SDF3):
+            cur = shape
+            # Apply from right to left so (Pos * Rot) * shape rotates first, then translates
+            for kind, val in reversed(self._ops):
+                if kind == "translate":
+                    cur = cur.translate(val)
+                elif kind == "rotate":
+                    rx, ry, rz = val
+                    if abs(rx) > 1e-12:
+                        cur = cur.rotate(rx, axis="x")
+                    if abs(ry) > 1e-12:
+                        cur = cur.rotate(ry, axis="y")
+                    if abs(rz) > 1e-12:
+                        cur = cur.rotate(rz, axis="z")
+            return cur
+        if isinstance(shape, m3d.Manifold):
+            cur_m = shape
+            for kind, val in reversed(self._ops):
+                if kind == "translate":
+                    cur_m = cur_m.translate(val)
+                elif kind == "rotate":
+                    cur_m = cur_m.rotate(val)
+            return cur_m
+        raise TypeError(f"Transform.apply expects SDF3 or Manifold, got {type(shape).__name__}")
+
+    def __mul__(self, other: Any) -> Any:
+        if isinstance(other, Transform):
+            return Transform(self._ops + other._ops)
+        if isinstance(other, LocationSet):
+            return LocationSet([Transform(self._ops + t._ops) for t in other._transforms])
+        if isinstance(other, (SDF3, m3d.Manifold)):
+            return self.apply(other)
+        return NotImplemented
+
+
+class LocationSet:
+    """Collection of build123d-style placement transforms (``PolarLocations``, ``GridLocations``, ``Locations``)."""
+
+    __slots__ = ("_transforms",)
+
+    def __init__(self, transforms: Sequence[Transform]) -> None:
+        self._transforms = tuple(transforms)
+
+    @property
+    def transforms(self) -> tuple[Transform, ...]:
+        return self._transforms
+
+    def __len__(self) -> int:
+        return len(self._transforms)
+
+    def __iter__(self) -> Iterator[Transform]:
+        return iter(self._transforms)
+
+    def apply(self, shape: Any, *, k: float = 0.0) -> Any:
+        if not self._transforms:
+            raise ValueError("Cannot apply empty LocationSet to shape")
+        if isinstance(shape, SDF3):
+            copies = [tf.apply(shape) for tf in self._transforms]
+            return union_all(copies, k=float(k))
+        if isinstance(shape, m3d.Manifold):
+            copies_m = [tf.apply(shape) for tf in self._transforms]
+            if len(copies_m) == 1:
+                return copies_m[0]
+            return m3d.Manifold.batch_boolean(copies_m, m3d.OpType.Add)
+        raise TypeError(f"LocationSet expects SDF3 or Manifold, got {type(shape).__name__}")
+
+    def __mul__(self, other: Any) -> Any:
+        if isinstance(other, Transform):
+            return LocationSet([Transform(t._ops + other._ops) for t in self._transforms])
+        if isinstance(other, LocationSet):
+            return LocationSet(
+                [Transform(t1._ops + t2._ops) for t1 in self._transforms for t2 in other._transforms]
             )
-        shape._require_bounds(f"stack_z item {idx}")
+        if isinstance(other, (SDF3, m3d.Manifold)):
+            return self.apply(other)
+        return NotImplemented
 
-    ov = float(overlap)
-    kf = float(k)
-    z0f = float(z0)
-    if not (math.isfinite(ov) and math.isfinite(kf) and math.isfinite(z0f)):
-        raise ValueError("stack_z overlap, k, and z0 must be finite")
 
-    first = items[0]
-    if center_xy:
-        placed_first = first.align(x="center", y="center", z="min", to=(0.0, 0.0, z0f))
+def Pos(
+    x: float | Vec3Like = 0.0,
+    y: float = 0.0,
+    z: float = 0.0,
+) -> Transform:
+    """build123d-style translation transform (``Pos(10, 20, 30) * shape``)."""
+    if isinstance(x, (int, float)) and not isinstance(x, bool):
+        delta = (float(x), float(y), float(z))
     else:
-        placed_first = first.align(z="min", to=(0.0, 0.0, z0f))
+        v = _as_vec3(x, name="Pos")
+        delta = (float(v[0]), float(v[1]), float(v[2]))
+    if not all(math.isfinite(c) for c in delta):
+        raise ValueError(f"Pos coordinates must be finite, got {delta}")
+    return Transform((("translate", delta),))
 
-    placed: list[SDF3] = [placed_first]
-    prev = placed_first
-    for shape in items[1:]:
-        cur = shape.sit_on(prev, overlap=ov)
-        if center_xy:
-            cur = cur.center_xy(0.0, 0.0)
-        placed.append(cur)
-        prev = cur
 
-    return union_all(placed, k=kf)
+def Rot(
+    rx: float | Vec3Like = 0.0,
+    ry: float = 0.0,
+    rz: float = 0.0,
+) -> Transform:
+    """build123d-style Euler XYZ rotation transform in degrees (``Rot(0, 0, 45) * shape``)."""
+    if isinstance(rx, (int, float)) and not isinstance(rx, bool):
+        angles = (float(rx), float(ry), float(rz))
+    else:
+        v = _as_vec3(rx, name="Rot")
+        angles = (float(v[0]), float(v[1]), float(v[2]))
+    if not all(math.isfinite(a) for a in angles):
+        raise ValueError(f"Rot angles must be finite, got {angles}")
+    return Transform((("rotate", angles),))
+
+
+def Locations(*items: Transform | Sequence[float]) -> LocationSet:
+    """build123d-style explicit placement list (``Locations((-15, 0, 0), (15, 0, 0)) * hole``)."""
+    if len(items) == 1 and isinstance(items[0], LocationSet):
+        return items[0]
+    tfs: list[Transform] = []
+    for item in items:
+        if isinstance(item, Transform):
+            tfs.append(item)
+        else:
+            seq = tuple(float(v) for v in item)
+            if len(seq) == 2:
+                tfs.append(Pos(seq[0], seq[1], 0.0))
+            elif len(seq) == 3:
+                tfs.append(Pos(seq[0], seq[1], seq[2]))
+            else:
+                raise ValueError(f"Locations item must be 2D/3D point or Transform, got {item!r}")
+    if not tfs:
+        raise ValueError("Locations requires at least one point or Transform")
+    return LocationSet(tfs)
+
+
+def PolarLocations(
+    radius: float,
+    count: int,
+    start_angle: float = 0.0,
+    *,
+    angle: float = 360.0,
+    rotate: bool = True,
+    center: Vec3Like = (0.0, 0.0, 0.0),
+) -> LocationSet:
+    """build123d-style polar placement pattern around +Z."""
+    r = float(radius)
+    n = int(count)
+    sa = float(start_angle)
+    ang = float(angle)
+    if n < 1:
+        raise ValueError(f"PolarLocations count must be >= 1, got {count}")
+    if not (math.isfinite(r) and math.isfinite(sa) and math.isfinite(ang)):
+        raise ValueError("PolarLocations radius, start_angle, and angle must be finite")
+    c64 = _as_vec3(center, name="center")
+    cx, cy, cz = float(c64[0]), float(c64[1]), float(c64[2])
+    step = ang / n
+    tfs: list[Transform] = []
+    for i in range(n):
+        deg = sa + i * step
+        rad = math.radians(deg)
+        p_tf = Pos(cx + r * math.cos(rad), cy + r * math.sin(rad), cz)
+        tfs.append(p_tf * Rot(0.0, 0.0, deg) if rotate else p_tf)
+    return LocationSet(tfs)
+
+
+def GridLocations(
+    x_spacing: float,
+    y_spacing: float,
+    x_count: int,
+    y_count: int,
+    *,
+    z: float = 0.0,
+    center: Sequence[float] = (0.0, 0.0),
+    align: tuple[str, str] = (Align.CENTER, Align.CENTER),
+) -> LocationSet:
+    """build123d-style 2D rectangular grid placement pattern."""
+    xs = float(x_spacing)
+    ys = float(y_spacing)
+    nx = int(x_count)
+    ny = int(y_count)
+    zf = float(z)
+    if nx < 1 or ny < 1:
+        raise ValueError(f"GridLocations counts must be >= 1, got ({x_count}, {y_count})")
+    if not (math.isfinite(xs) and math.isfinite(ys) and math.isfinite(zf)):
+        raise ValueError("GridLocations spacing and z must be finite")
+    cx, cy = float(center[0]), float(center[1])
+
+    def _axis_coords(spacing: float, count: int, origin: float, mode: str) -> list[float]:
+        span = spacing * (count - 1)
+        m = str(mode).strip().lower()
+        if m == "min":
+            lo = origin
+        elif m == "center":
+            lo = origin - 0.5 * span
+        elif m == "max":
+            lo = origin - span
+        else:
+            raise ValueError(f"GridLocations align must be 'min'|'center'|'max', got {mode!r}")
+        return [lo + i * spacing for i in range(count)]
+
+    x_coords = _axis_coords(xs, nx, cx, align[0])
+    y_coords = _axis_coords(ys, ny, cy, align[1])
+    tfs = [Pos(x, y, zf) for x in x_coords for y in y_coords]
+    return LocationSet(tfs)
+
+
+def _shape_face_center(target: Any, side: str, offset: float = 0.0) -> tuple[float, float, float]:
+    axis_idx, sign = _parse_side(side)
+    if isinstance(target, SDF3):
+        fc = list(target.face_center(side))
+    elif isinstance(target, m3d.Manifold):
+        bb = target.bounding_box()
+        fc = [
+            0.5 * (float(bb[0]) + float(bb[3])),
+            0.5 * (float(bb[1]) + float(bb[4])),
+            0.5 * (float(bb[2]) + float(bb[5])),
+        ]
+        fc[axis_idx] = float(bb[3 + axis_idx]) if sign > 0 else float(bb[axis_idx])
+    else:
+        raise TypeError(f"on_face target must be SDF3 or Manifold, got {type(target).__name__}")
+    fc[axis_idx] += sign * float(offset)
+    return (float(fc[0]), float(fc[1]), float(fc[2]))
+
+
+class Part:
+    """build123d-style context manager for declarative SDF3 + exact Manifold CSG assembly.
+
+    Supports nested placement contexts (``on_face``, ``polar``, ``grid``, ``at``) and
+    seamless hybrid exact ``manifold3d.Manifold`` boolean operations.
+    """
+
+    def __init__(self, k: float = 0.0) -> None:
+        kf = float(k)
+        if not math.isfinite(kf) or kf < 0.0:
+            raise ValueError(f"Part default smooth radius k must be finite and >= 0, got {k!r}")
+        self._default_k = kf
+        self._current: SDF3 | None = None
+        self._exact_ops: list[tuple[str, m3d.Manifold]] = []
+        self._loc_stack: list[tuple[Transform, ...]] = []
+
+    def __enter__(self) -> Part:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+        return False
+
+    @contextmanager
+    def _push_locations(self, tfs: Sequence[Transform]) -> Iterator[Part]:
+        self._loc_stack.append(tuple(tfs))
+        try:
+            yield self
+        finally:
+            self._loc_stack.pop()
+
+    def locations(self, loc: Transform | LocationSet) -> Any:
+        if isinstance(loc, Transform):
+            return self._push_locations((loc,))
+        if isinstance(loc, LocationSet):
+            return self._push_locations(loc.transforms)
+        raise TypeError(f"Part.locations expects Transform or LocationSet, got {type(loc).__name__}")
+
+    def at(self, x: float | Vec3Like, y: float = 0.0, z: float = 0.0) -> Any:
+        return self._push_locations((Pos(x, y, z),))
+
+    def on_face(self, target: Any, side: str = "top", *, offset: float = 0.0) -> Any:
+        pt = _shape_face_center(target, side, offset=offset)
+        return self._push_locations((Pos(pt),))
+
+    def polar(
+        self,
+        radius: float,
+        count: int,
+        start_angle: float = 0.0,
+        *,
+        angle: float = 360.0,
+        rotate: bool = True,
+    ) -> Any:
+        return self._push_locations(
+            PolarLocations(radius, count, start_angle, angle=angle, rotate=rotate).transforms
+        )
+
+    def grid(
+        self,
+        x_spacing: float,
+        y_spacing: float,
+        x_count: int,
+        y_count: int,
+        *,
+        z: float = 0.0,
+    ) -> Any:
+        return self._push_locations(
+            GridLocations(x_spacing, y_spacing, x_count, y_count, z=z).transforms
+        )
+
+    def _active_transforms(self) -> list[Transform]:
+        if not self._loc_stack:
+            return []
+        acc: list[Transform] = [Transform(())]
+        for layer in self._loc_stack:
+            acc = [Transform(a._ops + b._ops) for a in acc for b in layer]
+        return acc
+
+    def _place(self, item: Any, *, k: float = 0.0) -> Any:
+        tfs = self._active_transforms()
+        if not tfs:
+            return item
+        if len(tfs) == 1:
+            return tfs[0].apply(item)
+        return LocationSet(tfs).apply(item, k=k)
+
+    def add(self, shape: SDF3 | m3d.Manifold, *, k: float | None = None) -> Part:
+        eff_k = self._default_k if k is None else float(k)
+        if isinstance(shape, m3d.Manifold):
+            self._exact_ops.append(("add", self._place(shape)))
+            return self
+        if not isinstance(shape, SDF3):
+            raise TypeError(f"Part.add expects SDF3 or Manifold, got {type(shape).__name__}")
+        placed = self._place(shape, k=eff_k)
+        self._current = placed if self._current is None else self._current.union(placed, k=eff_k)
+        return self
+
+    def sub(self, shape: SDF3 | m3d.Manifold, *, k: float | None = None) -> Part:
+        eff_k = self._default_k if k is None else float(k)
+        if isinstance(shape, m3d.Manifold):
+            self._exact_ops.append(("sub", self._place(shape)))
+            return self
+        if not isinstance(shape, SDF3):
+            raise TypeError(f"Part.sub expects SDF3 or Manifold, got {type(shape).__name__}")
+        if self._current is None:
+            raise ValueError("Cannot subtract from an empty Part; call add() first.")
+        placed = self._place(shape, k=eff_k)
+        self._current = self._current.diff(placed, k=eff_k)
+        return self
+
+    cut = sub
+
+    def intersect(self, shape: SDF3 | m3d.Manifold, *, k: float | None = None) -> Part:
+        eff_k = self._default_k if k is None else float(k)
+        if isinstance(shape, m3d.Manifold):
+            self._exact_ops.append(("intersect", self._place(shape)))
+            return self
+        if not isinstance(shape, SDF3):
+            raise TypeError(f"Part.intersect expects SDF3 or Manifold, got {type(shape).__name__}")
+        if self._current is None:
+            raise ValueError("Cannot intersect an empty Part; call add() first.")
+        placed = self._place(shape, k=eff_k)
+        self._current = self._current.intersect(placed, k=eff_k)
+        return self
+
+    keep = intersect
+
+    def clip(
+        self,
+        *,
+        x_min: float | None = None,
+        x_max: float | None = None,
+        y_min: float | None = None,
+        y_max: float | None = None,
+        z_min: float | None = None,
+        z_max: float | None = None,
+        k: float = 0.0,
+    ) -> Part:
+        if self._current is None:
+            raise ValueError("Cannot clip an empty Part; call add() first.")
+        self._current = self._current.clip(
+            x_min=x_min,
+            x_max=x_max,
+            y_min=y_min,
+            y_max=y_max,
+            z_min=z_min,
+            z_max=z_max,
+            k=float(k),
+        )
+        return self
+
+    def flat_bottom(self, z: float = 0.0, *, k: float = 0.0) -> Part:
+        """Trim everything below Z = *z* on the organic base."""
+        return self.clip(z_min=float(z), k=float(k))
+
+    def flat_top(self, z: float, *, k: float = 0.0) -> Part:
+        """Trim everything above Z = *z* on the organic base."""
+        return self.clip(z_max=float(z), k=float(k))
+
+    @property
+    def has_exact_ops(self) -> bool:
+        return bool(self._exact_ops)
+
+    @property
+    def exact_ops(self) -> tuple[tuple[str, m3d.Manifold], ...]:
+        return tuple(self._exact_ops)
+
+    @property
+    def result(self) -> SDF3:
+        if self._current is None:
+            raise ValueError("Part is empty; add at least one SDF3 shape before reading .result")
+        return self._current
+
+    @property
+    def part(self) -> SDF3:
+        return self.result
+
+    @property
+    def shape(self) -> SDF3:
+        return self.result
+
+    def to_manifold(
+        self,
+        bounds_min: Sequence[float] | None = None,
+        bounds_max: Sequence[float] | None = None,
+        *,
+        resolution: int = 72,
+        clip_to_box: bool = False,
+        simplify_tol_mm: float = 0.15,
+        max_tris: int = 40_000,
+        narrow_band: bool = True,
+        project_steps: int = 2,
+        keep_largest_component: bool = False,
+    ) -> m3d.Manifold:
+        """Mesh the organic SDF3 base and apply any queued exact Manifold booleans."""
+        from .mesh_engine import sdf_to_manifold
+
+        man: m3d.Manifold | None = None
+        if self._current is not None:
+            man = sdf_to_manifold(
+                self._current,
+                bounds_min,
+                bounds_max,
+                resolution=resolution,
+                clip_to_box=clip_to_box,
+                simplify_tol_mm=simplify_tol_mm,
+                max_tris=max_tris,
+                narrow_band=narrow_band,
+                project_steps=project_steps,
+                keep_largest_component=keep_largest_component,
+            )
+        for op, operand in self._exact_ops:
+            if op == "add":
+                man = operand if man is None else (man + operand)
+            elif op == "sub":
+                if man is None:
+                    raise ValueError("Cannot apply exact subtraction to an empty Part")
+                man = man - operand
+            elif op == "intersect":
+                if man is None:
+                    raise ValueError("Cannot apply exact intersection to an empty Part")
+                man = man ^ operand
+        if man is None:
+            raise ValueError("Part is empty; add at least one SDF3 or Manifold before meshing")
+        return man
+
+
+def _align_manifold(
+    man: m3d.Manifold,
+    align: AlignSpec,
+    target: tuple[float, float, float],
+) -> m3d.Manifold:
+    norm = _normalize_align(align)
+    if norm is None:
+        return man
+    bb = man.bounding_box()
+    bmin = (float(bb[0]), float(bb[1]), float(bb[2]))
+    bmax = (float(bb[3]), float(bb[4]), float(bb[5]))
+    delta = [0.0, 0.0, 0.0]
+    for i, mode in enumerate(norm):
+        if mode is None:
+            continue
+        if mode == "min":
+            delta[i] = target[i] - bmin[i]
+        elif mode == "center":
+            delta[i] = target[i] - 0.5 * (bmin[i] + bmax[i])
+        elif mode == "max":
+            delta[i] = target[i] - bmax[i]
+        else:
+            raise ValueError(f"align mode must be 'min', 'center', or 'max', got {mode!r}")
+    if delta[0] == 0.0 and delta[1] == 0.0 and delta[2] == 0.0:
+        return man
+    return man.translate((delta[0], delta[1], delta[2]))
+
+
+def exact_box(
+    size: ScalarOrVec3,
+    y_or_center: float | Vec3Like | None = None,
+    z: float | None = None,
+    *,
+    center: Vec3Like | None = None,
+    align: AlignSpec = None,
+) -> m3d.Manifold:
+    """Create a crisp exact ``manifold3d.Manifold`` box matching ``box()`` arguments."""
+    eff_size: ScalarOrVec3 = size
+    eff_center: Vec3Like = (0.0, 0.0, 0.0) if center is None else center
+    if y_or_center is not None:
+        if (
+            z is not None
+            and isinstance(size, (int, float))
+            and not isinstance(size, bool)
+            and isinstance(y_or_center, (int, float))
+            and not isinstance(y_or_center, bool)
+            and isinstance(z, (int, float))
+            and not isinstance(z, bool)
+        ):
+            eff_size = (float(size), float(y_or_center), float(z))
+        elif z is None and center is None:
+            eff_center = y_or_center  # type: ignore[assignment]
+        else:
+            raise ValueError(
+                "exact_box() accepts exact_box(size, center=...) or exact_box(sx, sy, sz, center=...)"
+            )
+    elif z is not None:
+        raise ValueError("exact_box() requires both y and z when passing separate dimensions")
+    sz = _as_size3(eff_size, name="size")
+    c64 = _as_vec3(eff_center, name="center")
+    c = (float(c64[0]), float(c64[1]), float(c64[2]))
+    man = m3d.Manifold.cube((float(sz[0]), float(sz[1]), float(sz[2])), True).translate(c)
+    return _align_manifold(man, align, c)
+
+
+def exact_cylinder(
+    radius: float,
+    height: float,
+    center: Vec3Like = (0.0, 0.0, 0.0),
+    *,
+    align: AlignSpec = None,
+    quality: int = 32,
+) -> m3d.Manifold:
+    """Create a crisp exact ``manifold3d.Manifold`` cylinder with ``(radius, height)`` order."""
+    r = float(radius)
+    h = float(height)
+    if not (math.isfinite(r) and math.isfinite(h)) or r <= 0.0 or h <= 0.0:
+        raise ValueError(f"exact_cylinder radius and height must be finite and positive, got r={r}, h={h}")
+    q = max(3, int(quality))
+    c64 = _as_vec3(center, name="center")
+    c = (float(c64[0]), float(c64[1]), float(c64[2]))
+    man = m3d.Manifold.cylinder(h, r, r, q, True).translate(c)
+    return _align_manifold(man, align, c)
+
+
+def exact_sphere(
+    radius: float,
+    center: Vec3Like = (0.0, 0.0, 0.0),
+    *,
+    align: AlignSpec = None,
+    quality: int = 32,
+) -> m3d.Manifold:
+    """Create a crisp exact ``manifold3d.Manifold`` sphere matching ``sphere()`` arguments."""
+    r = float(radius)
+    if not math.isfinite(r) or r <= 0.0:
+        raise ValueError(f"exact_sphere radius must be finite and positive, got {r}")
+    q = max(4, int(quality))
+    c64 = _as_vec3(center, name="center")
+    c = (float(c64[0]), float(c64[1]), float(c64[2]))
+    man = m3d.Manifold.sphere(r, q).translate(c)
+    return _align_manifold(man, align, c)

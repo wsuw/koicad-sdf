@@ -1,17 +1,21 @@
-# `koicad-sdf` v2.0 AI / LLM 建模编程指南（AI Guide）
+# `koicad-sdf` v2.1 AI / LLM 建模编程指南（AI Guide）
 
-> **本文档专为 AI Agent / LLM 设计**。目标是让模型在写有机 3D 造型时，获得接近 `build123d` 的**空间确定性、一次通过率与美学完成度**。  
+> **本文档专为 AI Agent / LLM 设计**。目标是让模型在写有机 3D 造型时，获得与 `build123d` 一致的**空间确定性、声明式语法糖、一次通过率与美学完成度**。  
 > 在运行时也可通过 `uv run koicad-sdf doc --format json` 或 `koicad_sdf.get_sdk_reference()` 拉取机器可读契约。
 
 ---
 
-## 1. 铁律（先记牢这 5 条，避开 90% 错误）
+## 1. 铁律（先记牢这 6 条，避开 90% 错误）
 
 1. **脚本入口签名固定**：必须定义顶层 `def build(sdf, m3d, params, box):`，返回 `SDF3` 或 `m3d.Manifold`。
 2. **单位与朝向**：毫米（`mm`）、右手 **`+Z` 朝上**；在 KOICAD `coordinate_space="local"` 中，传入的 `box` 为 `min=(-sx/2, -sy/2, 0)`、`max=(+sx/2, +sy/2, sz)`，`Z = 0` 即底面接触面。
-3. **不要手算堆叠中心坐标**：绝对优先使用 **`sdf.revolve(...)`**、**`sdf.loft_sections(...)`**、**`sdf.extrude_polygon(...)`** 和 **`sdf.stack_z(...)` / `.sit_on(...)` / `.align(...)` / `.fit_box(box)`**，不要再用 4 个 `ellipsoid`/`capped_cone` 手算 `center=(0,0,sz*0.46)` 硬拼！
-4. **有机曲面用 SDF，工业锐边/钻孔用 `m3d.Manifold`**：用 `body = sdf.to_manifold(organic_sdf, resolution=96)` 转流形后，再用 `m3d.Manifold.cylinder/cube` 精确布尔切割，既有丝滑有机曲面又有刀锋级锐边。
-5. **返回前做边界兜底**：如果脚本接收 `box`（如 KOICAD `sdf_organic` Socket），返回 `shape.fit_box(box, anchor_z="min")`（想严格贴合底面且保比例）或检查 `shape.bounds` 落在 `box` 内，杜绝空体与意外裁切。
+3. **优先使用 `v2.1` 声明式语法，不要手算坐标与内腔轮廓**：
+   - 开口腔体/灯罩/碗杯：直接用 **`.hollow(wall, open_top=True, bottom_thickness=...)`**，不再手写两套内外轮廓；
+   - 复杂组装：用 **`with sdf.Part(k=4.0) as p:`**（`p.add` / `p.sub` / `p.intersect` / `p.result`）；
+   - 定位与贴合：用 **`sdf.Pos(x,y,z) * sdf.Rot(rx,ry,rz) * shape`**、**`align=(sdf.Align.CENTER, sdf.Align.CENTER, sdf.Align.MIN)`**、**`.attach_to(target, side="+x"|"+z")`**、**`sdf.stack(..., axis="x"|"y"|"z")`** 与 **`.clip(...)` / `.flat_bottom()`**。
+4. **有机曲面用 SDF，工业锐边/钻孔用 `sdf.exact_cylinder` / `sdf.exact_box`**：用 `body = sdf.to_manifold(organic_sdf, resolution=96)` 转流形后，直接用 **`sdf.exact_cylinder(radius, height, center=...)`**（与 `sdf.cylinder` 参数顺序完全一致，避免 `m3d.Manifold.cylinder(height, r)` 反序陷阱）做刀锋级布尔切割。
+5. **返回前做边界兜底**：如果脚本接收 `box`（如 KOICAD `sdf_organic` Socket），返回 `shape.fit_box(box, anchor_z="min")`（保比例贴底）或检查 `shape.bounds` 落在 `box` 内，杜绝空体与意外裁切。
+6. **排查薄壁破洞/浮岛**：`sdf_to_manifold_with_stats` 会输出 `num_components` 与 `warnings`；若镂空晶格边缘产生微小悬浮颗粒，可在 `sdf.to_manifold(..., keep_largest_component=True)` 自动保留主体。
 
 ---
 
@@ -20,13 +24,14 @@
 | 你要造什么 | 最佳写法（不要走弯路） |
 |---|---|
 | 花瓶、陶罐、杯碗、吊灯罩、台灯底座、旋木柱 | `sdf.revolve(profile_rz, close_to_axis=True, smooth_profile=True)` |
-| 中空薄壁器皿（可控精确壁厚） | ① 外轮廓 `revolve` − 内腔 `revolve`（推荐，颈壁厚完全可控）；② 或 `revolve(wall_loop, close_to_axis=False)`；③ 或 `.shell(wall_mm) - sdf.slab(z0=mouth_z)` |
-| 异形茶几面、云朵镜框、有机支架、圆角切板 | `sdf.extrude_polygon(pts_2d, height, bevel=...)` |
+| 中空薄壁器皿（花瓶/碗/开口灯罩） | **首选** `outer.hollow(10.0, open_top=True, bottom_thickness=14.0)`（双通灯罩加 `open_bottom=True`）；需要异形变壁厚时再用外轮廓 − 内腔 `revolve` |
+| 异形茶几面、云朵镜框、有机支架、圆角切板 | `sdf.extrude_polygon(pts_2d, height, bevel=..., align=(sdf.Align.CENTER, sdf.Align.CENTER, sdf.Align.MIN))` |
 | 人体工学椅壳、流线型扶手、外八字异形腿、扭转雕塑柱 | `sdf.loft_sections(sections, interp="catmull_rom")`（用每层 `offset` 与 `angle_deg` 控制弯弧与扭转） |
-| 多段垂直装配（灯具、雕塑、奖杯、柱式摆件） | `sdf.stack_z([base, stem, head], overlap=4.0, k=6.0, z0=0.0)` |
+| 多段装配（竖向灯具 / 横向扶手 / 侧贴把手） | `sdf.stack([a, b, c], axis="z"|"x"|"y", overlap=4.0, k=6.0)` 或 `handle.attach_to(mug, side="+x", overlap=6.0)` |
+| 切平底面 / 轴向裁切 / 保尺寸圆角 | `.flat_bottom(0.0)` / `.clip(x_min=..., z_max=...)` / `.round_edges(3.0)` |
 | 异形把手、藤编管、动物角、连续骨架 | `sdf.spline_tube(points, radii=[...], smooth_k=4.0)` |
 | 镂空晶格灯罩、散热格栅、仿生吸音墙板 | `sdf.gyroid(period, thickness)` / `schwarz_p` / `diamond_tpms` 与有界外壳做 `.intersect(...)` |
-| 带精确螺纹孔/卡槽/平切口的有机件 | `sdf.to_manifold(shape, resolution=96) - m3d.Manifold.cylinder(...)` |
+| 带精确螺纹孔/卡槽/平切口的有机件 | `sdf.to_manifold(shape, resolution=96) - sdf.exact_cylinder(radius=5.0, height=30.0, center=...)` |
 
 ---
 
@@ -63,16 +68,19 @@ def build(sdf, m3d, params, box):
     return shell.fit_box(box, anchor_z="min") if box else shell
 ```
 
-### 范式 C：多段声明式堆叠台灯 / 落地灯（`stack_z`）
+### 范式 C：多段声明式堆叠台灯 / 落地灯（`stack` + 3 辐灯罩内撑）
 
 ```python
 def build(sdf, m3d, params, box):
-    foot = sdf.revolve([(56.0, 0.0), (50.0, 14.0), (22.0, 24.0)], smooth_profile=True)
-    stem = sdf.cylinder(11.0, 180.0)
-    shade = sdf.revolve([(92.0, 0.0), (84.0, 65.0), (52.0, 125.0)], smooth_profile=True)
-    shade_hollow = sdf.revolve([(82.0, -4.0), (74.0, 65.0), (42.0, 129.0)], smooth_profile=True)
-    shade = shade.diff(shade_hollow, k=1.5)
-    lamp = sdf.stack_z([foot, stem, shade], overlap=6.0, k=5.0, z0=0.0)
+    foot = sdf.revolve([(56.0, 0.0), (52.0, 12.0), (24.0, 26.0)], smooth_profile=True)
+    stem = sdf.cylinder(11.0, 145.0)
+    shade = sdf.revolve([(88.0, 0.0), (82.0, 56.0), (54.0, 112.0)], smooth_profile=True).hollow(
+        11.0, open_top=True, open_bottom=True, k=1.5
+    )
+    spoke = sdf.capsule((0.0, 0.0, 18.0), (81.0, 0.0, 18.0), 4.0).circular_array(3)
+    hub = sdf.cylinder(15.0, 16.0, center=(0.0, 0.0, 18.0))
+    shade_with_spider = shade.union(spoke, k=3.0).union(hub, k=3.0)
+    lamp = sdf.stack([foot, stem, shade_with_spider], axis="z", overlap=14.0, k=5.0, start=0.0).flat_bottom(0.0)
     return lamp.fit_box(box, anchor_z="min") if box else lamp
 ```
 

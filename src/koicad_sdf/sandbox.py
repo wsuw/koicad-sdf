@@ -16,9 +16,21 @@ import manifold3d as m3d
 import numpy as np
 
 from .bounds import Bounds3
-from .mesh_engine import OrganicMeshError, sdf_to_manifold
+from .mesh_engine import OrganicMeshError, sdf_to_manifold, sdf_to_manifold_with_stats
 from .primitives import (
+    Align,
+    GridLocations,
+    LocationSet,
+    Locations,
+    Part,
+    PolarLocations,
+    Pos,
+    Rot,
     SDF3,
+    Transform,
+    _exceeds_polar_sector,
+    _normalize_align,
+    _shape_face_center,
     box,
     capped_cone,
     capsule,
@@ -35,6 +47,7 @@ from .primitives import (
     smooth_union,
     sphere,
     spline_tube,
+    stack,
     stack_z,
     tapered_capsule,
     torus,
@@ -48,6 +61,7 @@ __all__ = [
     "SdfSandboxViolationError",
     "evaluate_sdf_preset",
     "execute_sdf_script",
+    "execute_sdf_script_with_stats",
     "validate_sdf_script_ast",
 ]
 
@@ -1922,6 +1936,22 @@ class _SafeSDF3(_ReadOnlyProxy):
         return (float(c[0]), float(c[1]), float(c[2]))
 
     @property
+    def x_min(self) -> float:
+        return float(self._raw().x_min)
+
+    @property
+    def x_max(self) -> float:
+        return float(self._raw().x_max)
+
+    @property
+    def y_min(self) -> float:
+        return float(self._raw().y_min)
+
+    @property
+    def y_max(self) -> float:
+        return float(self._raw().y_max)
+
+    @property
     def z_min(self) -> float:
         return float(self._raw().z_min)
 
@@ -1929,7 +1959,148 @@ class _SafeSDF3(_ReadOnlyProxy):
     def z_max(self) -> float:
         return float(self._raw().z_max)
 
+    def face_center(self, side: str) -> tuple[float, float, float]:
+        fc = self._raw().face_center(side)
+        return (float(fc[0]), float(fc[1]), float(fc[2]))
+
     # --- Declarative Spatial Layout ---
+
+    def move(
+        self,
+        dx: float | Sequence[float],
+        dy: float = 0.0,
+        dz: float = 0.0,
+    ) -> _SafeSDF3:
+        if isinstance(dx, (int, float)) and not isinstance(dx, bool):
+            delta: tuple[float, float, float] = (float(dx), float(dy), float(dz))
+        else:
+            delta = _as_vec3(dx, label="move")
+        return self._wrap(self._raw().move(delta), self._node_cost() + 1)
+
+    def at(
+        self,
+        x: float | Sequence[float],
+        y: float = 0.0,
+        z: float = 0.0,
+    ) -> _SafeSDF3:
+        if isinstance(x, (int, float)) and not isinstance(x, bool):
+            target: tuple[float, float, float] = (float(x), float(y), float(z))
+        else:
+            target = _as_vec3(x, label="at")
+        return self._wrap(self._raw().at(target), self._node_cost() + 1)
+
+    def rx(
+        self, angle_deg: float, center: Sequence[float] = (0.0, 0.0, 0.0)
+    ) -> _SafeSDF3:
+        return self._wrap(
+            self._raw().rx(float(angle_deg), center=_as_vec3(center, label="rx center")),
+            self._node_cost() + 1,
+        )
+
+    def ry(
+        self, angle_deg: float, center: Sequence[float] = (0.0, 0.0, 0.0)
+    ) -> _SafeSDF3:
+        return self._wrap(
+            self._raw().ry(float(angle_deg), center=_as_vec3(center, label="ry center")),
+            self._node_cost() + 1,
+        )
+
+    def rz(
+        self, angle_deg: float, center: Sequence[float] = (0.0, 0.0, 0.0)
+    ) -> _SafeSDF3:
+        return self._wrap(
+            self._raw().rz(float(angle_deg), center=_as_vec3(center, label="rz center")),
+            self._node_cost() + 1,
+        )
+
+    def attach_to(
+        self,
+        target: _SafeSDF3,
+        side: str = "+z",
+        *,
+        overlap: float = 0.0,
+        align: str | None = "center",
+    ) -> _SafeSDF3:
+        target_raw = _unwrap_sdf3(target)
+        return self._wrap(
+            self._raw().attach_to(
+                target_raw,
+                side=side,
+                overlap=float(overlap),
+                align=align,
+            ),
+            self._node_cost() + 1,
+        )
+
+    def clip(
+        self,
+        *,
+        x_min: float | None = None,
+        x_max: float | None = None,
+        y_min: float | None = None,
+        y_max: float | None = None,
+        z_min: float | None = None,
+        z_max: float | None = None,
+        k: float = 0.0,
+    ) -> _SafeSDF3:
+        return self._wrap(
+            self._raw().clip(
+                x_min=x_min,
+                x_max=x_max,
+                y_min=y_min,
+                y_max=y_max,
+                z_min=z_min,
+                z_max=z_max,
+                k=float(k),
+            ),
+            self._node_cost() + 2,
+        )
+
+    def flat_bottom(self, z: float = 0.0, *, k: float = 0.0) -> _SafeSDF3:
+        return self._wrap(
+            self._raw().flat_bottom(float(z), k=float(k)),
+            self._node_cost() + 2,
+        )
+
+    def flat_top(self, z: float, *, k: float = 0.0) -> _SafeSDF3:
+        return self._wrap(
+            self._raw().flat_top(float(z), k=float(k)),
+            self._node_cost() + 2,
+        )
+
+    def round_edges(self, radius: float) -> _SafeSDF3:
+        return self._wrap(
+            self._raw().round_edges(float(radius)),
+            self._node_cost() + 2,
+        )
+
+    def hollow(
+        self,
+        wall: float,
+        *,
+        open_top: bool = True,
+        open_bottom: bool = False,
+        bottom_thickness: float | None = None,
+        top_thickness: float | None = None,
+        k: float = 0.0,
+    ) -> _SafeSDF3:
+        mult = 2 + (1 if open_top else 0) + (1 if open_bottom else 0)
+        new_cost = self._node_cost() * mult + 4
+        if new_cost > _MAX_SDF_NODES:
+            raise _SandboxAbort(
+                f"SDF expression graph cost ({new_cost}) exceeds sandbox limit ({_MAX_SDF_NODES})"
+            )
+        return self._wrap(
+            self._raw().hollow(
+                float(wall),
+                open_top=bool(open_top),
+                open_bottom=bool(open_bottom),
+                bottom_thickness=None if bottom_thickness is None else float(bottom_thickness),
+                top_thickness=None if top_thickness is None else float(top_thickness),
+                k=float(k),
+            ),
+            new_cost,
+        )
 
     def align(
         self,
@@ -2148,10 +2319,70 @@ class _SafeSDF3(_ReadOnlyProxy):
         self,
         count: int,
         center: Sequence[float] = (0.0, 0.0),
+        *,
+        start_angle: float = 0.0,
+        mode: str = "auto",
+        k: float = 0.0,
     ) -> _SafeSDF3:
+        if isinstance(count, bool) or not isinstance(count, (int, float)):
+            raise _SandboxAbort("circular_array count must be an int")
+        n = int(count)
+        if n < 1 or n > _MAX_UNION_SHAPES:
+            raise _SandboxAbort(
+                f"circular_array count ({n}) must be in 1..{_MAX_UNION_SHAPES}"
+            )
+        cx_cy = _as_vec2(center, label="circular_array center")
+        raw = self._raw()
+        mode_key = str(mode).strip().lower()
+        kf = float(k)
+        will_union = (
+            mode_key == "union"
+            or kf > 0.0
+            or (mode_key == "auto" and _exceeds_polar_sector(raw.bounds, n, cx_cy[0], cx_cy[1]))
+        )
+        added_cost = (self._node_cost() * max(0, n - 1) + n) if will_union else 2
+        new_cost = self._node_cost() + added_cost
+        if new_cost > _MAX_SDF_NODES:
+            raise _SandboxAbort(
+                f"circular_array expression graph cost ({new_cost}) exceeds sandbox limit ({_MAX_SDF_NODES})"
+            )
         return self._wrap(
-            self._raw().circular_array(count, center=center),
-            self._node_cost() + 1,
+            raw.circular_array(
+                n,
+                center=cx_cy,
+                start_angle=float(start_angle),
+                mode=mode,
+                k=kf,
+            ),
+            new_cost,
+        )
+
+    def perforate(
+        self,
+        pattern: _SafeSDF3,
+        *,
+        x: tuple[float, float] | None = None,
+        y: tuple[float, float] | None = None,
+        z: tuple[float, float] | None = None,
+        k: float = 2.0,
+        overlap: float = 2.0,
+    ) -> _SafeSDF3:
+        pat_raw, pat_cost = _unwrap_sdf3_with_cost(pattern)
+        new_cost = self._node_cost() + pat_cost + 4
+        if new_cost > _MAX_SDF_NODES:
+            raise _SandboxAbort(
+                f"perforate expression graph cost ({new_cost}) exceeds sandbox limit ({_MAX_SDF_NODES})"
+            )
+        return self._wrap(
+            self._raw().perforate(
+                pat_raw,
+                x=x,
+                y=y,
+                z=z,
+                k=float(k),
+                overlap=float(overlap),
+            ),
+            new_cost,
         )
 
     def noise(
@@ -2223,10 +2454,487 @@ def _extract_box_bounds(
     return (bmin[0], bmin[1], bmin[2]), (bmax[0], bmax[1], bmax[2])
 
 
+_MAX_TRANSFORM_OPS = 64
+_MAX_LOCATION_ITEMS = 256
+
+
+class _SafeTransform(_ReadOnlyProxy):
+    """Read-only proxy for build123d-style Pos/Rot transforms inside the SDF sandbox."""
+
+    __slots__ = ("_tf",)
+
+    def __init__(self, tf: Transform) -> None:
+        if len(tf._ops) > _MAX_TRANSFORM_OPS:
+            raise _SandboxAbort(
+                f"Transform chain length ({len(tf._ops)}) exceeds sandbox limit ({_MAX_TRANSFORM_OPS})"
+            )
+        object.__setattr__(self, "_tf", tf)
+
+    def _raw(self) -> Transform:
+        return object.__getattribute__(self, "_tf")
+
+    def __mul__(self, other: Any) -> Any:
+        tf = self._raw()
+        if isinstance(other, _SafeTransform):
+            other_tf = other._raw()
+            return _SafeTransform(Transform(tf._ops + other_tf._ops))
+        if isinstance(other, _SafeLocationSet):
+            other_loc = other._raw()
+            return _SafeLocationSet(
+                LocationSet([Transform(tf._ops + t._ops) for t in other_loc.transforms])
+            )
+        if isinstance(other, _SafeSDF3):
+            raw_sdf, cost = _unwrap_sdf3_with_cost(other)
+            new_cost = cost + max(1, len(tf._ops))
+            if new_cost > _MAX_SDF_NODES:
+                raise _SandboxAbort(
+                    f"SDF expression graph cost ({new_cost}) exceeds sandbox limit ({_MAX_SDF_NODES})"
+                )
+            return other._wrap(tf.apply(raw_sdf), new_cost)
+        if isinstance(other, _SafeManifold):
+            return _SafeManifold(tf.apply(other._raw()))
+        raise OrganicMeshError(
+            f"Transform multiplication expects Transform, LocationSet, SDF3, or Manifold, got {type(other).__name__}"
+        )
+
+    def __getattr__(self, name: str) -> Any:
+        raise _SandboxAbort(
+            f"Access to Transform.{name!r} is not allowed in SDF sandbox"
+        )
+
+
+class _SafeLocationSet(_ReadOnlyProxy):
+    """Read-only proxy for PolarLocations / GridLocations / Locations inside the SDF sandbox."""
+
+    __slots__ = ("_loc",)
+
+    def __init__(self, loc: LocationSet) -> None:
+        if len(loc) > _MAX_LOCATION_ITEMS:
+            raise _SandboxAbort(
+                f"LocationSet size ({len(loc)}) exceeds sandbox limit ({_MAX_LOCATION_ITEMS})"
+            )
+        for tf in loc.transforms:
+            if len(tf._ops) > _MAX_TRANSFORM_OPS:
+                raise _SandboxAbort(
+                    f"Transform chain length ({len(tf._ops)}) exceeds sandbox limit ({_MAX_TRANSFORM_OPS})"
+                )
+        object.__setattr__(self, "_loc", loc)
+
+    def _raw(self) -> LocationSet:
+        return object.__getattribute__(self, "_loc")
+
+    def __len__(self) -> int:
+        return len(self._raw())
+
+    def __mul__(self, other: Any) -> Any:
+        loc = self._raw()
+        if isinstance(other, _SafeTransform):
+            other_tf = other._raw()
+            return _SafeLocationSet(
+                LocationSet([Transform(t._ops + other_tf._ops) for t in loc.transforms])
+            )
+        if isinstance(other, _SafeLocationSet):
+            other_loc = other._raw()
+            total = len(loc) * len(other_loc)
+            if total > _MAX_LOCATION_ITEMS:
+                raise _SandboxAbort(
+                    f"Composed LocationSet size ({total}) exceeds sandbox limit ({_MAX_LOCATION_ITEMS})"
+                )
+            return _SafeLocationSet(
+                LocationSet(
+                    [Transform(t1._ops + t2._ops) for t1 in loc.transforms for t2 in other_loc.transforms]
+                )
+            )
+        if isinstance(other, _SafeSDF3):
+            raw_sdf, cost = _unwrap_sdf3_with_cost(other)
+            n = len(loc)
+            new_cost = cost * n + n
+            if new_cost > _MAX_SDF_NODES:
+                raise _SandboxAbort(
+                    f"LocationSet SDF graph cost ({new_cost}) exceeds sandbox limit ({_MAX_SDF_NODES})"
+                )
+            return other._wrap(loc.apply(raw_sdf), new_cost)
+        if isinstance(other, _SafeManifold):
+            return _SafeManifold(loc.apply(other._raw()))
+        raise OrganicMeshError(
+            f"LocationSet multiplication expects Transform, LocationSet, SDF3, or Manifold, got {type(other).__name__}"
+        )
+
+    def __getattr__(self, name: str) -> Any:
+        raise _SandboxAbort(
+            f"Access to LocationSet.{name!r} is not allowed in SDF sandbox"
+        )
+
+
+class _SafePartLocContext(_ReadOnlyProxy):
+    """Read-only context manager pushing/popping placement transforms on _SafePartBuilder."""
+
+    __slots__ = ("_builder", "_tfs")
+
+    def __init__(self, builder: _SafePartBuilder, tfs: Sequence[Transform]) -> None:
+        object.__setattr__(self, "_builder", builder)
+        object.__setattr__(self, "_tfs", tuple(tfs))
+
+    def __enter__(self) -> _SafePartBuilder:
+        builder = object.__getattribute__(self, "_builder")
+        tfs = object.__getattribute__(self, "_tfs")
+        stack_list = object.__getattribute__(builder, "_loc_stack")
+        # Guard Cartesian product size before pushing
+        cur_count = 1
+        for layer in stack_list:
+            cur_count *= len(layer)
+        if cur_count * len(tfs) > _MAX_LOCATION_ITEMS:
+            raise _SandboxAbort(
+                f"Nested Part location count ({cur_count * len(tfs)}) exceeds sandbox limit ({_MAX_LOCATION_ITEMS})"
+            )
+        stack_list.append(tfs)
+        return builder
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+        builder = object.__getattribute__(self, "_builder")
+        stack_list = object.__getattribute__(builder, "_loc_stack")
+        if stack_list:
+            stack_list.pop()
+        return False
+
+    def __getattr__(self, name: str) -> Any:
+        raise _SandboxAbort(
+            f"Access to PartContext.{name!r} is not allowed in SDF sandbox"
+        )
+
+
+class _SafePartBuilder(_ReadOnlyProxy):
+    """Read-only context manager proxy for ``with sdf.Part(k=...) as p:``."""
+
+    __slots__ = ("_default_k", "_current", "_exact_ops", "_loc_stack", "_sdf_ns")
+
+    def __init__(self, k: float = 0.0, *, sdf_ns: _SafeSdfNamespace | None = None) -> None:
+        kf = float(k)
+        if not math.isfinite(kf) or kf < 0.0:
+            raise ValueError(f"Part default k must be finite and >= 0, got {k!r}")
+        object.__setattr__(self, "_default_k", kf)
+        object.__setattr__(self, "_current", None)
+        object.__setattr__(self, "_exact_ops", [])
+        object.__setattr__(self, "_loc_stack", [])
+        object.__setattr__(self, "_sdf_ns", sdf_ns)
+
+    def __enter__(self) -> _SafePartBuilder:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+        return False
+
+    def _active_transforms(self) -> list[Transform]:
+        stack_list = object.__getattribute__(self, "_loc_stack")
+        if not stack_list:
+            return []
+        acc: list[Transform] = [Transform(())]
+        for layer in stack_list:
+            acc = [Transform(a._ops + b._ops) for a in acc for b in layer]
+        return acc
+
+    def _place_sdf(self, shape: _SafeSDF3, *, k: float = 0.0) -> _SafeSDF3:
+        tfs = self._active_transforms()
+        if not tfs:
+            return shape
+        raw_sdf, cost = _unwrap_sdf3_with_cost(shape)
+        n = len(tfs)
+        new_cost = cost * n + n
+        if new_cost > _MAX_SDF_NODES:
+            raise _SandboxAbort(
+                f"Part placed SDF graph cost ({new_cost}) exceeds sandbox limit ({_MAX_SDF_NODES})"
+            )
+        if n == 1:
+            return shape._wrap(tfs[0].apply(raw_sdf), new_cost)
+        return shape._wrap(LocationSet(tfs).apply(raw_sdf, k=k), new_cost)
+
+    def _place_manifold(self, man: _SafeManifold) -> m3d.Manifold:
+        raw_man = man._raw()
+        tfs = self._active_transforms()
+        if not tfs:
+            return raw_man
+        if len(tfs) == 1:
+            return tfs[0].apply(raw_man)
+        return LocationSet(tfs).apply(raw_man)
+
+    def locations(self, loc: _SafeTransform | _SafeLocationSet) -> _SafePartLocContext:
+        if isinstance(loc, _SafeTransform):
+            return _SafePartLocContext(self, (loc._raw(),))
+        if isinstance(loc, _SafeLocationSet):
+            return _SafePartLocContext(self, loc._raw().transforms)
+        raise OrganicMeshError(
+            f"Part.locations expects Transform or LocationSet, got {type(loc).__name__}"
+        )
+
+    def at(
+        self,
+        x: float | Sequence[float],
+        y: float = 0.0,
+        z: float = 0.0,
+    ) -> _SafePartLocContext:
+        if isinstance(x, (int, float)) and not isinstance(x, bool):
+            tf = Pos(float(x), float(y), float(z))
+        else:
+            tf = Pos(_as_vec3(x, label="Part.at"))
+        return _SafePartLocContext(self, (tf,))
+
+    def on_face(
+        self,
+        target: _SafeSDF3 | _SafeManifold,
+        side: str = "top",
+        *,
+        offset: float = 0.0,
+    ) -> _SafePartLocContext:
+        if isinstance(target, _SafeSDF3):
+            raw_target: Any = target._raw()
+        elif isinstance(target, _SafeManifold):
+            raw_target = target._raw()
+        else:
+            raise OrganicMeshError(
+                f"Part.on_face expects SDF3 or Manifold, got {type(target).__name__}"
+            )
+        pt = _shape_face_center(raw_target, side, offset=float(offset))
+        return _SafePartLocContext(self, (Pos(pt),))
+
+    def polar(
+        self,
+        radius: float,
+        count: int,
+        start_angle: float = 0.0,
+        *,
+        angle: float = 360.0,
+        rotate: bool = True,
+    ) -> _SafePartLocContext:
+        if isinstance(count, bool) or not isinstance(count, (int, float)):
+            raise _SandboxAbort("Part.polar count must be an int")
+        n = int(count)
+        if n < 1 or n > _MAX_LOCATION_ITEMS:
+            raise _SandboxAbort(
+                f"Part.polar count ({n}) must be in 1..{_MAX_LOCATION_ITEMS}"
+            )
+        loc = PolarLocations(
+            float(radius), n, float(start_angle), angle=float(angle), rotate=bool(rotate)
+        )
+        return _SafePartLocContext(self, loc.transforms)
+
+    def grid(
+        self,
+        x_spacing: float,
+        y_spacing: float,
+        x_count: int,
+        y_count: int,
+        *,
+        z: float = 0.0,
+    ) -> _SafePartLocContext:
+        nx, ny = int(x_count), int(y_count)
+        if nx < 1 or ny < 1 or nx * ny > _MAX_LOCATION_ITEMS:
+            raise _SandboxAbort(
+                f"Part.grid size ({nx}x{ny}) must be in 1..{_MAX_LOCATION_ITEMS}"
+            )
+        loc = GridLocations(float(x_spacing), float(y_spacing), nx, ny, z=float(z))
+        return _SafePartLocContext(self, loc.transforms)
+
+    def add(self, shape: _SafeSDF3 | _SafeManifold, *, k: float | None = None) -> _SafePartBuilder:
+        if isinstance(shape, _SafeManifold):
+            exact_ops = object.__getattribute__(self, "_exact_ops")
+            if len(exact_ops) >= _MAX_BOOLEAN_BATCH:
+                raise _SandboxAbort(
+                    f"Part exact boolean count exceeds sandbox limit ({_MAX_BOOLEAN_BATCH})"
+                )
+            exact_ops.append(("add", self._place_manifold(shape)))
+            return self
+        if not isinstance(shape, _SafeSDF3):
+            raise OrganicMeshError(f"Part.add expects SDF3 or Manifold, got {type(shape).__name__}")
+        cur = object.__getattribute__(self, "_current")
+        eff_k = object.__getattribute__(self, "_default_k") if k is None else float(k)
+        placed = self._place_sdf(shape, k=eff_k)
+        nxt = placed if cur is None else cur.union(placed, k=eff_k)
+        object.__setattr__(self, "_current", nxt)
+        return self
+
+    def sub(self, shape: _SafeSDF3 | _SafeManifold, *, k: float | None = None) -> _SafePartBuilder:
+        if isinstance(shape, _SafeManifold):
+            exact_ops = object.__getattribute__(self, "_exact_ops")
+            if len(exact_ops) >= _MAX_BOOLEAN_BATCH:
+                raise _SandboxAbort(
+                    f"Part exact boolean count exceeds sandbox limit ({_MAX_BOOLEAN_BATCH})"
+                )
+            exact_ops.append(("sub", self._place_manifold(shape)))
+            return self
+        if not isinstance(shape, _SafeSDF3):
+            raise OrganicMeshError(f"Part.sub expects SDF3 or Manifold, got {type(shape).__name__}")
+        cur = object.__getattribute__(self, "_current")
+        if cur is None:
+            raise OrganicMeshError("Cannot subtract from an empty Part; call add() first.")
+        eff_k = object.__getattribute__(self, "_default_k") if k is None else float(k)
+        placed = self._place_sdf(shape, k=eff_k)
+        object.__setattr__(self, "_current", cur.diff(placed, k=eff_k))
+        return self
+
+    cut = sub
+
+    def intersect(self, shape: _SafeSDF3 | _SafeManifold, *, k: float | None = None) -> _SafePartBuilder:
+        if isinstance(shape, _SafeManifold):
+            exact_ops = object.__getattribute__(self, "_exact_ops")
+            if len(exact_ops) >= _MAX_BOOLEAN_BATCH:
+                raise _SandboxAbort(
+                    f"Part exact boolean count exceeds sandbox limit ({_MAX_BOOLEAN_BATCH})"
+                )
+            exact_ops.append(("intersect", self._place_manifold(shape)))
+            return self
+        if not isinstance(shape, _SafeSDF3):
+            raise OrganicMeshError(f"Part.intersect expects SDF3 or Manifold, got {type(shape).__name__}")
+        cur = object.__getattribute__(self, "_current")
+        if cur is None:
+            raise OrganicMeshError("Cannot intersect an empty Part; call add() first.")
+        eff_k = object.__getattribute__(self, "_default_k") if k is None else float(k)
+        placed = self._place_sdf(shape, k=eff_k)
+        object.__setattr__(self, "_current", cur.intersect(placed, k=eff_k))
+        return self
+
+    keep = intersect
+
+    def clip(
+        self,
+        *,
+        x_min: float | None = None,
+        x_max: float | None = None,
+        y_min: float | None = None,
+        y_max: float | None = None,
+        z_min: float | None = None,
+        z_max: float | None = None,
+        k: float = 0.0,
+    ) -> _SafePartBuilder:
+        cur = object.__getattribute__(self, "_current")
+        if cur is None:
+            raise OrganicMeshError("Cannot clip an empty Part; call add() first.")
+        clipped = cur.clip(
+            x_min=x_min,
+            x_max=x_max,
+            y_min=y_min,
+            y_max=y_max,
+            z_min=z_min,
+            z_max=z_max,
+            k=float(k),
+        )
+        object.__setattr__(self, "_current", clipped)
+        return self
+
+    def flat_bottom(self, z: float = 0.0, *, k: float = 0.0) -> _SafePartBuilder:
+        return self.clip(z_min=float(z), k=float(k))
+
+    def flat_top(self, z: float, *, k: float = 0.0) -> _SafePartBuilder:
+        return self.clip(z_max=float(z), k=float(k))
+
+    __add__ = add
+    __iadd__ = add
+    __or__ = add
+    __ior__ = add
+    __sub__ = sub
+    __isub__ = sub
+    __and__ = intersect
+    __iand__ = intersect
+
+    @property
+    def result(self) -> _SafeSDF3:
+        cur = object.__getattribute__(self, "_current")
+        if cur is None:
+            raise OrganicMeshError("Part is empty; add at least one SDF3 shape before reading .result")
+        return cur
+
+    @property
+    def part(self) -> _SafeSDF3:
+        return self.result
+
+    @property
+    def shape(self) -> _SafeSDF3:
+        return self.result
+
+    def to_manifold(
+        self,
+        box: _SafeBounds3 | Mapping[str, Any] | Sequence[Sequence[float]] | None = None,
+        *,
+        resolution: int | None = None,
+        clip_to_box: bool | None = None,
+        simplify_tol_mm: float | None = None,
+        max_tris: int | None = None,
+        narrow_band: bool | None = None,
+        project_steps: int | None = None,
+        keep_largest_component: bool = False,
+    ) -> _SafeManifold:
+        sdf_ns = object.__getattribute__(self, "_sdf_ns")
+        if sdf_ns is None:
+            raise OrganicMeshError("Part.to_manifold requires an active sandbox namespace")
+        cur = object.__getattribute__(self, "_current")
+        exact_ops = object.__getattribute__(self, "_exact_ops")
+        man_proxy: _SafeManifold | None = None
+        if cur is not None:
+            man_proxy = sdf_ns.to_manifold(
+                cur,
+                box=box,
+                resolution=resolution,
+                clip_to_box=clip_to_box,
+                simplify_tol_mm=simplify_tol_mm,
+                max_tris=max_tris,
+                narrow_band=narrow_band,
+                project_steps=project_steps,
+                keep_largest_component=keep_largest_component,
+            )
+        raw_man: m3d.Manifold | None = None if man_proxy is None else man_proxy._raw()
+        for op, operand in exact_ops:
+            if op == "add":
+                raw_man = operand if raw_man is None else (raw_man + operand)
+            elif op == "sub":
+                if raw_man is None:
+                    raise OrganicMeshError("Cannot apply exact subtraction to an empty Part")
+                raw_man = raw_man - operand
+            elif op == "intersect":
+                if raw_man is None:
+                    raise OrganicMeshError("Cannot apply exact intersection to an empty Part")
+                raw_man = raw_man ^ operand
+        if raw_man is None:
+            raise OrganicMeshError("Part is empty; add at least one SDF3 or Manifold before meshing")
+        return _SafeManifold(raw_man)
+
+    def __getattr__(self, name: str) -> Any:
+        raise _SandboxAbort(
+            f"Access to Part.{name!r} is not allowed in SDF sandbox"
+        )
+
+
+def _align_manifold(
+    man: m3d.Manifold,
+    align: Any,
+    target: tuple[float, float, float],
+) -> m3d.Manifold:
+    norm = _normalize_align(align)
+    if norm is None:
+        return man
+    bb = man.bounding_box()
+    bmin = (float(bb[0]), float(bb[1]), float(bb[2]))
+    bmax = (float(bb[3]), float(bb[4]), float(bb[5]))
+    delta = [0.0, 0.0, 0.0]
+    for i, mode in enumerate(norm):
+        if mode is None:
+            continue
+        if mode == "min":
+            delta[i] = target[i] - bmin[i]
+        elif mode == "center":
+            delta[i] = target[i] - 0.5 * (bmin[i] + bmax[i])
+        elif mode == "max":
+            delta[i] = target[i] - bmax[i]
+        else:
+            raise ValueError(f"align mode must be 'min', 'center', or 'max', got {mode!r}")
+    if delta[0] == 0.0 and delta[1] == 0.0 and delta[2] == 0.0:
+        return man
+    return man.translate((delta[0], delta[1], delta[2]))
+
+
 class _SafeSdfNamespace(_ReadOnlyProxy):
     """Curated ``sdf`` factory namespace injected into ``build(sdf, m3d, params, box)``."""
 
     __slots__ = (
+        "Align",
         "_default_box",
         "_default_resolution",
         "_default_clip_to_box",
@@ -2251,6 +2959,14 @@ class _SafeSdfNamespace(_ReadOnlyProxy):
         default_project_steps: int = 2,
         deadline: float,
     ) -> None:
+        object.__setattr__(
+            self,
+            "Align",
+            _SafeEnumProxy(
+                "Align",
+                {"MIN": Align.MIN, "CENTER": Align.CENTER, "MAX": Align.MAX},
+            ),
+        )
         object.__setattr__(self, "_default_box", default_box)
         object.__setattr__(
             self,
@@ -2278,38 +2994,155 @@ class _SafeSdfNamespace(_ReadOnlyProxy):
             tight_bounds_calls=object.__getattribute__(self, "_tight_bounds_calls"),
         )
 
+    def Pos(
+        self,
+        x: float | Sequence[float] = 0.0,
+        y: float = 0.0,
+        z: float = 0.0,
+    ) -> _SafeTransform:
+        if isinstance(x, (int, float)) and not isinstance(x, bool):
+            return _SafeTransform(Pos(float(x), float(y), float(z)))
+        return _SafeTransform(Pos(_as_vec3(x, label="Pos")))
+
+    def Rot(
+        self,
+        rx: float | Sequence[float] = 0.0,
+        ry: float = 0.0,
+        rz: float = 0.0,
+    ) -> _SafeTransform:
+        if isinstance(rx, (int, float)) and not isinstance(rx, bool):
+            return _SafeTransform(Rot(float(rx), float(ry), float(rz)))
+        return _SafeTransform(Rot(_as_vec3(rx, label="Rot")))
+
+    def Part(self, k: float = 0.0) -> _SafePartBuilder:
+        return _SafePartBuilder(k=float(k), sdf_ns=self)
+
+    def Locations(self, *items: Any) -> _SafeLocationSet:
+        if len(items) > _MAX_LOCATION_ITEMS:
+            raise _SandboxAbort(
+                f"sdf.Locations size ({len(items)}) exceeds sandbox limit ({_MAX_LOCATION_ITEMS})"
+            )
+        raw_items: list[Any] = []
+        for it in items:
+            if isinstance(it, _SafeTransform):
+                raw_items.append(it._raw())
+            elif isinstance(it, _SafeLocationSet):
+                raw_items.append(it._raw())
+            else:
+                seq = _materialize_bounded(it, limit=4, label="sdf.Locations item")
+                raw_items.append(tuple(float(v) for v in seq))
+        return _SafeLocationSet(Locations(*raw_items))
+
+    def PolarLocations(
+        self,
+        radius: float,
+        count: int,
+        start_angle: float = 0.0,
+        *,
+        angle: float = 360.0,
+        rotate: bool = True,
+        center: Sequence[float] = (0.0, 0.0, 0.0),
+    ) -> _SafeLocationSet:
+        if isinstance(count, bool) or not isinstance(count, (int, float)):
+            raise _SandboxAbort("sdf.PolarLocations count must be an int")
+        n = int(count)
+        if n < 1 or n > _MAX_LOCATION_ITEMS:
+            raise _SandboxAbort(
+                f"sdf.PolarLocations count ({n}) must be in 1..{_MAX_LOCATION_ITEMS}"
+            )
+        return _SafeLocationSet(
+            PolarLocations(
+                float(radius),
+                n,
+                float(start_angle),
+                angle=float(angle),
+                rotate=bool(rotate),
+                center=_as_vec3(center, label="PolarLocations center"),
+            )
+        )
+
+    def GridLocations(
+        self,
+        x_spacing: float,
+        y_spacing: float,
+        x_count: int,
+        y_count: int,
+        *,
+        z: float = 0.0,
+        center: Sequence[float] = (0.0, 0.0),
+        align: tuple[str, str] = (Align.CENTER, Align.CENTER),
+    ) -> _SafeLocationSet:
+        nx, ny = int(x_count), int(y_count)
+        if nx < 1 or ny < 1 or nx * ny > _MAX_LOCATION_ITEMS:
+            raise _SandboxAbort(
+                f"sdf.GridLocations size ({nx}x{ny}) must be in 1..{_MAX_LOCATION_ITEMS}"
+            )
+        return _SafeLocationSet(
+            GridLocations(
+                float(x_spacing),
+                float(y_spacing),
+                nx,
+                ny,
+                z=float(z),
+                center=_as_vec2(center, label="GridLocations center"),
+                align=align,
+            )
+        )
+
     def sphere(
-        self, radius: float, center: Sequence[float] = (0.0, 0.0, 0.0)
+        self,
+        radius: float,
+        center: Sequence[float] = (0.0, 0.0, 0.0),
+        *,
+        align: Any = None,
     ) -> _SafeSDF3:
-        return self._wrap(sphere(radius, center=center), 1)
+        return self._wrap(sphere(radius, center=center, align=align), 1)
 
     def ellipsoid(
-        self, radii: Sequence[float], center: Sequence[float] = (0.0, 0.0, 0.0)
+        self,
+        radii: Sequence[float],
+        center: Sequence[float] = (0.0, 0.0, 0.0),
+        *,
+        align: Any = None,
     ) -> _SafeSDF3:
-        return self._wrap(ellipsoid(radii, center=center), 1)
+        return self._wrap(ellipsoid(radii, center=center, align=align), 1)
 
     def box(
         self,
         size: float | Sequence[float],
-        center: Sequence[float] = (0.0, 0.0, 0.0),
+        y_or_center: float | Sequence[float] | None = None,
+        z: float | None = None,
+        *,
+        center: Sequence[float] | None = None,
+        align: Any = None,
     ) -> _SafeSDF3:
-        return self._wrap(box(size, center=center), 1)
+        return self._wrap(
+            box(size, y_or_center, z, center=center, align=align), 1
+        )
 
     def rounded_box(
         self,
         size: float | Sequence[float],
         radius: float,
         center: Sequence[float] = (0.0, 0.0, 0.0),
+        *,
+        align: Any = None,
     ) -> _SafeSDF3:
-        return self._wrap(rounded_box(size, radius, center=center), 1)
+        return self._wrap(
+            rounded_box(size, radius, center=center, align=align), 1
+        )
 
     def cylinder(
         self,
         radius: float,
         height: float,
         center: Sequence[float] = (0.0, 0.0, 0.0),
+        *,
+        align: Any = None,
     ) -> _SafeSDF3:
-        return self._wrap(cylinder(radius, height, center=center), 1)
+        return self._wrap(
+            cylinder(radius, height, center=center, align=align), 1
+        )
 
     def capped_cone(
         self,
@@ -2317,9 +3150,14 @@ class _SafeSdfNamespace(_ReadOnlyProxy):
         radius_top: float,
         height: float,
         center: Sequence[float] = (0.0, 0.0, 0.0),
+        *,
+        align: Any = None,
     ) -> _SafeSDF3:
         return self._wrap(
-            capped_cone(radius_bottom, radius_top, height, center=center), 1
+            capped_cone(
+                radius_bottom, radius_top, height, center=center, align=align
+            ),
+            1,
         )
 
     def capsule(
@@ -2337,8 +3175,81 @@ class _SafeSdfNamespace(_ReadOnlyProxy):
         major_radius: float,
         minor_radius: float,
         center: Sequence[float] = (0.0, 0.0, 0.0),
+        *,
+        align: Any = None,
     ) -> _SafeSDF3:
-        return self._wrap(torus(major_radius, minor_radius, center=center), 1)
+        return self._wrap(
+            torus(major_radius, minor_radius, center=center, align=align), 1
+        )
+
+    def exact_box(
+        self,
+        size: float | Sequence[float],
+        y_or_center: float | Sequence[float] | None = None,
+        z: float | None = None,
+        *,
+        center: Sequence[float] | None = None,
+        align: Any = None,
+    ) -> _SafeManifold:
+        eff_size: float | Sequence[float] = size
+        eff_center: Sequence[float] = (0.0, 0.0, 0.0) if center is None else center
+        if y_or_center is not None:
+            if (
+                z is not None
+                and isinstance(size, (int, float))
+                and not isinstance(size, bool)
+                and isinstance(y_or_center, (int, float))
+                and not isinstance(y_or_center, bool)
+                and isinstance(z, (int, float))
+                and not isinstance(z, bool)
+            ):
+                eff_size = (float(size), float(y_or_center), float(z))
+            elif z is None and center is None:
+                eff_center = y_or_center  # type: ignore[assignment]
+            else:
+                raise ValueError(
+                    "exact_box() accepts exact_box(size, center=...) or exact_box(sx, sy, sz, center=...)"
+                )
+        elif z is not None:
+            raise ValueError("exact_box() requires both y and z when passing separate dimensions")
+        sz = _as_vec3(eff_size, label="exact_box size")
+        c = _as_vec3(eff_center, label="exact_box center")
+        man = m3d.Manifold.cube(sz, True).translate(c)
+        return _SafeManifold(_align_manifold(man, align, c))
+
+    def exact_cylinder(
+        self,
+        radius: float,
+        height: float,
+        center: Sequence[float] = (0.0, 0.0, 0.0),
+        *,
+        align: Any = None,
+        quality: int = 32,
+    ) -> _SafeManifold:
+        r = float(radius)
+        h = float(height)
+        if r <= 0.0 or h <= 0.0:
+            raise ValueError(f"exact_cylinder radius and height must be positive, got r={r}, h={h}")
+        c = _as_vec3(center, label="exact_cylinder center")
+        q = _clamp_quality(quality)
+        man = m3d.Manifold.cylinder(h, r, r, q, True).translate(c)
+        return _SafeManifold(_align_manifold(man, align, c))
+
+    def exact_sphere(
+        self,
+        radius: float,
+        center: Sequence[float] = (0.0, 0.0, 0.0),
+        *,
+        align: Any = None,
+        quality: int = 32,
+    ) -> _SafeManifold:
+        r = float(radius)
+        if r <= 0.0:
+            raise ValueError(f"exact_sphere radius must be positive, got {r}")
+        c = _as_vec3(center, label="exact_sphere center")
+        q = _clamp_quality(quality)
+        man = m3d.Manifold.sphere(r, q).translate(c)
+        return _SafeManifold(_align_manifold(man, align, c))
 
     def plane(
         self,
@@ -2366,6 +3277,7 @@ class _SafeSdfNamespace(_ReadOnlyProxy):
         smooth_profile: bool = False,
         samples_per_seg: int = 6,
         center: Sequence[float] = (0.0, 0.0, 0.0),
+        align: Any = None,
     ) -> _SafeSDF3:
         pts = _validate_2d_points_bounded(
             profile_rz,
@@ -2392,6 +3304,7 @@ class _SafeSdfNamespace(_ReadOnlyProxy):
                 smooth_profile=bool(smooth_profile),
                 samples_per_seg=clamped_samples,
                 center=_as_vec3(center, label="revolve center"),
+                align=align,
             ),
             cost,
         )
@@ -2403,6 +3316,7 @@ class _SafeSdfNamespace(_ReadOnlyProxy):
         *,
         bevel: float = 0.0,
         center: Sequence[float] = (0.0, 0.0, 0.0),
+        align: Any = None,
     ) -> _SafeSDF3:
         pts = _validate_2d_points_bounded(
             points_2d,
@@ -2416,6 +3330,7 @@ class _SafeSdfNamespace(_ReadOnlyProxy):
                 float(height),
                 bevel=float(bevel),
                 center=_as_vec3(center, label="extrude_polygon center"),
+                align=align,
             ),
             cost,
         )
@@ -2426,6 +3341,7 @@ class _SafeSdfNamespace(_ReadOnlyProxy):
         *,
         interp: str = "catmull_rom",
         center: Sequence[float] = (0.0, 0.0, 0.0),
+        align: Any = None,
     ) -> _SafeSDF3:
         raw_secs = _materialize_bounded(
             sections,
@@ -2472,6 +3388,7 @@ class _SafeSdfNamespace(_ReadOnlyProxy):
                 clean_secs,
                 interp=interp,
                 center=_as_vec3(center, label="loft_sections center"),
+                align=align,
             ),
             total_cost,
         )
@@ -2575,6 +3492,41 @@ class _SafeSdfNamespace(_ReadOnlyProxy):
             raw_shapes.append(raw_s)
         return self._wrap(union_all(raw_shapes, k=float(k)), total_cost)
 
+    def stack(
+        self,
+        shapes: Sequence[_SafeSDF3],
+        *,
+        axis: str = "z",
+        overlap: float = 0.0,
+        k: float = 0.0,
+        start: float = 0.0,
+        align_other: str | None = "center",
+    ) -> _SafeSDF3:
+        items = _materialize_bounded(
+            shapes, limit=_MAX_UNION_SHAPES, label="sdf.stack shapes"
+        )
+        raw_shapes: list[SDF3] = []
+        total_cost = 1
+        for s in items:
+            raw_s, c = _unwrap_sdf3_with_cost(s)
+            total_cost += c + 1
+            if total_cost > _MAX_SDF_NODES:
+                raise _SandboxAbort(
+                    f"sdf.stack expression cost ({total_cost}) exceeds sandbox limit ({_MAX_SDF_NODES})"
+                )
+            raw_shapes.append(raw_s)
+        return self._wrap(
+            stack(
+                raw_shapes,
+                axis=axis,
+                overlap=float(overlap),
+                k=float(k),
+                start=float(start),
+                align_other=align_other,
+            ),
+            total_cost,
+        )
+
     def stack_z(
         self,
         shapes: Sequence[_SafeSDF3],
@@ -2619,6 +3571,7 @@ class _SafeSdfNamespace(_ReadOnlyProxy):
         max_tris: int | None = None,
         narrow_band: bool | None = None,
         project_steps: int | None = None,
+        keep_largest_component: bool = False,
     ) -> _SafeManifold:
         deadline = object.__getattribute__(self, "_deadline")
         if time.monotonic() > deadline:
@@ -2680,6 +3633,7 @@ class _SafeSdfNamespace(_ReadOnlyProxy):
                 max_tris=eff_max_tris,
                 narrow_band=eff_nb,
                 project_steps=eff_proj,
+                keep_largest_component=bool(keep_largest_component),
             )
         except RecursionError as exc:
             raise _SandboxAbort(
@@ -2800,7 +3754,7 @@ def _is_missing_box_error(exc: Exception, script: str) -> bool:
     return bool(_BOX_IDENT_RE.search(lines[deepest_lineno - 1]))
 
 
-def execute_sdf_script(
+def execute_sdf_script_with_stats(
     script: str,
     params: Mapping[str, Any] | None = None,
     box: Mapping[str, Any] | None = None,
@@ -2812,8 +3766,9 @@ def execute_sdf_script(
     timeout_s: float = _DEFAULT_TIMEOUT_S,
     narrow_band: bool = True,
     project_steps: int = 2,
-) -> m3d.Manifold:
-    """Validate and execute a sandboxed SDF/Manifold script, returning a watertight Manifold."""
+    keep_largest_component: bool = False,
+) -> tuple[m3d.Manifold, dict[str, Any]]:
+    """Validate and execute a sandboxed SDF/Manifold script, returning ``(manifold, stats)``."""
     tree = validate_sdf_script_ast(script)
     rewritten = _SandboxOpRewriter().visit(tree)
     ast.fix_missing_locations(rewritten)
@@ -2953,11 +3908,68 @@ def execute_sdf_script(
     if time.monotonic() > deadline:
         raise SdfSandboxViolationError("SDF script exceeded wall-clock timeout")
 
+    eff_clip = False if (bmin is None and bmax is None) else clip_to_box
+
+    if isinstance(result, _SafePartBuilder):
+        cur_sdf_proxy = object.__getattribute__(result, "_current")
+        exact_ops = list(object.__getattribute__(result, "_exact_ops"))
+        if cur_sdf_proxy is None and not exact_ops:
+            raise OrganicMeshError("Returned Part is empty; add at least one SDF3 or Manifold.")
+        man: m3d.Manifold | None = None
+        stats: dict[str, Any] = {}
+        if cur_sdf_proxy is not None:
+            raw_sdf = _unwrap_sdf3(cur_sdf_proxy)
+            try:
+                man, stats = sdf_to_manifold_with_stats(
+                    raw_sdf,
+                    bmin,
+                    bmax,
+                    resolution=eff_res,
+                    max_resolution=_MAX_RESOLUTION,
+                    clip_to_box=eff_clip if not exact_ops else False,
+                    simplify_tol_mm=simplify_tol_mm,
+                    max_tris=max_tris,
+                    narrow_band=narrow_band,
+                    project_steps=project_steps,
+                    keep_largest_component=bool(keep_largest_component),
+                )
+            except RecursionError as exc:
+                raise SdfSandboxViolationError(
+                    "SDF expression tree exceeded maximum recursion depth"
+                ) from exc
+        for op, operand in exact_ops:
+            if op == "add":
+                man = operand if man is None else (man + operand)
+            elif op == "sub":
+                if man is None:
+                    raise OrganicMeshError("Cannot apply exact subtraction to an empty Part")
+                man = man - operand
+            elif op == "intersect":
+                if man is None:
+                    raise OrganicMeshError("Cannot apply exact intersection to an empty Part")
+                man = man ^ operand
+        assert man is not None
+        final_man = _finalize_manifold(
+            man,
+            bmin,
+            bmax,
+            clip_to_box=eff_clip,
+            simplify_tol_mm=simplify_tol_mm if not exact_ops else 0.0,
+            max_tris=max_tris,
+        )
+        parts = final_man.decompose()
+        if keep_largest_component and len(parts) > 1:
+            final_man = max(parts, key=lambda p: float(p.volume()))
+            parts = [final_man]
+        stats.setdefault("warnings", [])
+        stats["num_components"] = int(len(parts))
+        stats.setdefault("raw_num_components", int(len(parts)))
+        return final_man, stats
+
     if isinstance(result, (_SafeSDF3, SDF3)):
         raw_sdf = _unwrap_sdf3(result)
-        eff_clip = False if (bmin is None and bmax is None) else clip_to_box
         try:
-            return sdf_to_manifold(
+            return sdf_to_manifold_with_stats(
                 raw_sdf,
                 bmin,
                 bmax,
@@ -2968,6 +3980,7 @@ def execute_sdf_script(
                 max_tris=max_tris,
                 narrow_band=narrow_band,
                 project_steps=project_steps,
+                keep_largest_component=bool(keep_largest_component),
             )
         except RecursionError as exc:
             raise SdfSandboxViolationError(
@@ -2976,18 +3989,63 @@ def execute_sdf_script(
 
     if isinstance(result, (_SafeManifold, m3d.Manifold)):
         raw_man = _unwrap_manifold(result)
-        return _finalize_manifold(
+        final_man = _finalize_manifold(
             raw_man,
             bmin,
             bmax,
-            clip_to_box=False if (bmin is None and bmax is None) else clip_to_box,
+            clip_to_box=eff_clip,
             simplify_tol_mm=simplify_tol_mm,
             max_tris=max_tris,
         )
+        parts = final_man.decompose()
+        raw_num = int(len(parts))
+        warnings: list[str] = []
+        if keep_largest_component and raw_num > 1:
+            final_man = max(parts, key=lambda p: float(p.volume()))
+            parts = [final_man]
+            warnings.append(f"Removed {raw_num - 1} disconnected fragment(s).")
+        elif raw_num > 1:
+            warnings.append(f"Mesh has {raw_num} disconnected components.")
+        return final_man, {
+            "num_components": int(len(parts)),
+            "raw_num_components": raw_num,
+            "warnings": warnings,
+        }
 
     raise OrganicMeshError(
-        f"build() must return an SDF3 or Manifold, got {type(result).__name__}"
+        f"build() must return an SDF3, Part, or Manifold, got {type(result).__name__}"
     )
+
+
+def execute_sdf_script(
+    script: str,
+    params: Mapping[str, Any] | None = None,
+    box: Mapping[str, Any] | None = None,
+    *,
+    resolution: int = 72,
+    clip_to_box: bool = False,
+    simplify_tol_mm: float = 0.15,
+    max_tris: int = 40_000,
+    timeout_s: float = _DEFAULT_TIMEOUT_S,
+    narrow_band: bool = True,
+    project_steps: int = 2,
+    keep_largest_component: bool = False,
+) -> m3d.Manifold:
+    """Validate and execute a sandboxed SDF/Manifold script, returning a watertight Manifold."""
+    man, _stats = execute_sdf_script_with_stats(
+        script,
+        params=params,
+        box=box,
+        resolution=resolution,
+        clip_to_box=clip_to_box,
+        simplify_tol_mm=simplify_tol_mm,
+        max_tris=max_tris,
+        timeout_s=timeout_s,
+        narrow_band=narrow_band,
+        project_steps=project_steps,
+        keep_largest_component=keep_largest_component,
+    )
+    return man
 
 
 def _require_finite_float(val: Any, *, name: str) -> float:

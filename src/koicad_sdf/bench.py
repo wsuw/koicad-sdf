@@ -7,6 +7,7 @@ from typing import Any, Callable, Mapping
 
 import manifold3d as m3d
 
+from ._version import __version__
 from .mesh_engine import sdf_to_manifold_with_stats
 from .primitives import (
     SDF3,
@@ -363,7 +364,7 @@ def run_benchmark(*, compare: bool = False, resolution: int = 96) -> dict[str, A
         )
 
     return {
-        "engine_version": "2.0.0",
+        "engine_version": __version__,
         "resolution": res,
         "compare": bool(compare),
         "models": results,

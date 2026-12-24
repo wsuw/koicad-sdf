@@ -1,9 +1,10 @@
-"""Single-source AI/LLM SDK reference for ``koicad_sdf`` v2.0."""
+"""Single-source AI/LLM SDK reference for ``koicad_sdf`` v2.1."""
 
 from __future__ import annotations
 
 from typing import Any, Mapping
 
+from ._version import __version__
 from .sandbox import ALLOWED_SDF_IMPORTS, SUPPORTED_SDF_PRESETS
 
 __all__ = [
@@ -13,44 +14,49 @@ __all__ = [
 
 _EXAMPLE_REVOLVED_VASE = """\
 def build(sdf, m3d, params, box):
-    profile = [(38.0, 0.0), (68.0, 70.0), (64.0, 145.0), (36.0, 210.0), (44.0, 248.0)]
-    vessel = sdf.revolve(profile, smooth_profile=True)
+    outer = [(38.0, 0.0), (68.0, 70.0), (64.0, 145.0), (36.0, 210.0), (44.0, 248.0)]
+    vessel = sdf.revolve(outer, smooth_profile=True)
     flute = sdf.cylinder(8.5, 215.0, center=(62.0, 0.0, 116.0)).circular_array(12).twist(0.45)
     ribs = flute.intersect(vessel.dilate(4.5), k=4.0)
-    hollow_pts = [(0.0, 14.0), (24.0, 24.0), (48.0, 75.0), (44.0, 145.0), (22.0, 210.0), (30.0, 260.0)]
-    hollow = sdf.revolve(hollow_pts, smooth_profile=True)
-    vase = vessel.union(ribs, k=4.0).diff(hollow, k=2.5)
-    return vase.fit_box(box, anchor_z="min") if box else vase
+    with sdf.Part(k=4.0) as p:
+        p.add(vessel.hollow(10.0, open_top=True, bottom_thickness=14.0, k=2.0))
+        p.add(ribs, k=4.0)
+    return p.result.fit_box(box, anchor_z="min") if box else p.result
 """
 
 _EXAMPLE_STACK_Z = """\
 def build(sdf, m3d, params, box):
-    foot = sdf.revolve([(48.0, 0.0), (42.0, 14.0), (20.0, 22.0)], smooth_profile=True)
-    stem = sdf.cylinder(12.0, 110.0)
-    shade = sdf.revolve([(55.0, 0.0), (68.0, 45.0), (38.0, 110.0)], smooth_profile=True).shell(4.0)
-    lamp = sdf.stack_z([foot, stem, shade], overlap=4.0, k=6.0, z0=0.0)
+    foot = sdf.revolve([(56.0, 0.0), (52.0, 12.0), (24.0, 26.0)], smooth_profile=True)
+    stem = sdf.cylinder(11.0, 145.0)
+    shade = sdf.revolve([(88.0, 0.0), (82.0, 56.0), (54.0, 112.0)], smooth_profile=True).hollow(
+        11.0, open_top=True, open_bottom=True, k=1.5
+    )
+    spoke = sdf.capsule((0.0, 0.0, 18.0), (81.0, 0.0, 18.0), 4.0).circular_array(3)
+    hub = sdf.cylinder(15.0, 16.0, center=(0.0, 0.0, 18.0))
+    shade_with_spider = shade.union(spoke, k=3.0).union(hub, k=3.0)
+    lamp = sdf.stack([foot, stem, shade_with_spider], axis="z", overlap=14.0, k=5.0, start=0.0).flat_bottom(0.0)
     return lamp.fit_box(box) if box else lamp
 """
 
 _EXAMPLE_HYBRID_M3D = """\
 def build(sdf, m3d, params, box):
     pts = [(-40.0, -24.0), (40.0, -24.0), (40.0, 10.0), (14.0, 28.0), (-40.0, 28.0)]
-    bracket_sdf = sdf.extrude_polygon(pts, height=18.0, bevel=2.5).align(z="min")
+    bracket_sdf = sdf.extrude_polygon(pts, height=18.0, bevel=2.5, align=(sdf.Align.CENTER, sdf.Align.CENTER, sdf.Align.MIN))
     body = sdf.to_manifold(bracket_sdf, resolution=80)
-    bore = m3d.Manifold.cylinder(30.0, 5.0, 5.0, quality=32, center=True).translate((-22.0, 0.0, 9.0))
+    bore = sdf.exact_cylinder(radius=5.0, height=30.0, center=(-22.0, 0.0, 9.0))
     return body - bore
 """
 
 
 def get_sdk_reference() -> dict[str, Any]:
-    """Return the structured, single-source AI/LLM SDK reference for ``koicad_sdf`` v2.0."""
+    """Return the structured, single-source AI/LLM SDK reference for ``koicad_sdf`` v2.1."""
     return {
         "engine": {
             "name": "koicad-sdf",
-            "version": "2.0.0",
+            "version": __version__,
             "mesher": (
                 "float32 two-stage B=4 narrow-band Marching Cubes + "
-                "zero-level-set gradient projection -> manifold3d 4.0 watertight Manifold"
+                "zero-level-set gradient projection + connected-component diagnostics -> manifold3d 4.0 watertight Manifold"
             ),
             "max_resolution": 160,
         },
@@ -61,22 +67,37 @@ def get_sdk_reference() -> dict[str, Any]:
             "box_optional": True,
             "gltf_export": "meters, +Y up (auto-converted on .glb export; .stl and .obj stay mm, +Z up)",
         },
-        "script_signature": "def build(sdf, m3d, params, box) -> SDF3 | m3d.Manifold",
+        "script_signature": "def build(sdf, m3d, params, box) -> SDF3 | Part | m3d.Manifold",
         "allowed_imports": sorted(ALLOWED_SDF_IMPORTS),
         "presets": sorted(SUPPORTED_SDF_PRESETS),
         "primitives": [
-            "sdf.sphere(radius, center=(0,0,0))",
-            "sdf.ellipsoid(radii, center=(0,0,0))",
-            "sdf.box(size, center=(0,0,0))",
-            "sdf.rounded_box(size, radius, center=(0,0,0))",
-            "sdf.cylinder(radius, height, center=(0,0,0))",
-            "sdf.capped_cone(radius_bottom, radius_top, height, center=(0,0,0))",
+            "sdf.sphere(radius, center=(0,0,0), *, align=None)",
+            "sdf.ellipsoid(radii, center=(0,0,0), *, align=None)",
+            "sdf.box(size_or_sx, [sy, sz], *, center=(0,0,0), align=None)  # accepts box((sx,sy,sz)) OR box(sx,sy,sz)",
+            "sdf.rounded_box(size, radius, center=(0,0,0), *, align=None)",
+            "sdf.cylinder(radius, height, center=(0,0,0), *, align=None)",
+            "sdf.capped_cone(radius_bottom, radius_top, height, center=(0,0,0), *, align=None)",
             "sdf.capsule(a, b, radius)",
             "sdf.tapered_capsule(a, b, r1, r2)",
-            "sdf.torus(major_radius, minor_radius, center=(0,0,0))",
+            "sdf.torus(major_radius, minor_radius, center=(0,0,0), *, align=None)",
             "sdf.plane(normal=(0,0,1), point=(0,0,0))",
             "sdf.slab(x0=None, x1=None, y0=None, y1=None, z0=None, z1=None)",
             "sdf.spline_tube(points, radius=10.0, radii=None, closed=False, smooth_k=0.0, samples_per_seg=6)",
+            "sdf.exact_box(size_or_sx, [sy, sz], *, center=(0,0,0), align=None) -> Manifold  # crisp B-Rep-like exact cube",
+            "sdf.exact_cylinder(radius, height, center=(0,0,0), *, align=None, quality=32) -> Manifold  # same (radius, height) order as sdf.cylinder",
+            "sdf.exact_sphere(radius, center=(0,0,0), *, align=None, quality=32) -> Manifold",
+        ],
+        "build123d_ergonomics": [
+            "sdf.Align.MIN / sdf.Align.CENTER / sdf.Align.MAX  # pass to align=(Align.CENTER, Align.CENTER, Align.MIN)",
+            "sdf.Pos(x, y, z) * sdf.Rot(rx, ry, rz) * shape  # composable right-to-left transforms on SDF3 and Manifold",
+            "sdf.PolarLocations(radius, count, start_angle=0.0, *, rotate=True) / sdf.GridLocations(xs, ys, nx, ny) / sdf.Locations(*pts)",
+            "with sdf.Part(k=0.0) as p: with p.on_face(target, 'top'): with p.polar(r, n): p.add(a); p.sub(exact_cyl); return p  # unified organic + exact Manifold builder",
+            ".hollow(wall, *, open_top=True, open_bottom=False, bottom_thickness=None, top_thickness=None, k=0.0)  # one-line vessel/shade hollowing",
+            ".perforate(pattern, *, x=None, y=None, z=None, k=2.0, overlap=2.0)  # one-line TPMS lattice window keeping solid rims",
+            ".clip(x_min=..., x_max=..., y_min=..., y_max=..., z_min=..., z_max=..., k=0.0) / .flat_bottom(z=0.0) / .flat_top(z)",
+            ".round_edges(radius)  # size-preserving outer edge rounding",
+            ".attach_to(target, side='+x'|'-x'|'+y'|'-y'|'+z'|'-z'|'top'|'bottom'|'left'|'right'|'front'|'back', *, overlap=0.0, align='center')",
+            "sdf.stack(shapes, *, axis='x'|'y'|'z', overlap=0.0, k=0.0, start=0.0, align_other='center')",
         ],
         "profiles_2d_to_3d": [
             {
@@ -103,13 +124,27 @@ def get_sdk_reference() -> dict[str, Any]:
         "layout_methods": [
             ".align(x=None, y=None, z=None, to=(0.0, 0.0, 0.0))  # 'min'|'center'|'max' per axis",
             ".center_xy(x=0.0, y=0.0)",
+            ".move(dx, dy=0.0, dz=0.0) / .at(x, y=0.0, z=0.0) / .rx(deg) / .ry(deg) / .rz(deg)",
             ".sit_on(target_sdf_or_z, *, overlap=0.0)  # place z_min onto target z_max - overlap",
+            ".attach_to(target, side='+z', *, overlap=0.0, align='center')  # flush 6-direction attachment",
+            ".face_center(side) -> (x, y, z)  # center of 'top'|'bottom'|'+x'|'-x'|'+y'|'-y'",
             ".fit_box(box, *, margin=0.0, keep_aspect=True, anchor_z='min')  # scale & place inside box",
             ".tight_bounds(resolution=24) -> Bounds3  # coarse numerical AABB tightening (clamped <= 32 in sandbox)",
+            "sdf.stack(shapes, *, axis='z', overlap=0.0, k=0.0, start=0.0, align_other='center')",
             "sdf.stack_z(shapes, *, overlap=0.0, k=0.0, z0=0.0, center_xy=True)  # bottom-to-top declarative stack",
         ],
         "bounds_properties": {
-            "sdf_properties": [".bounds -> Bounds3 | None", ".size", ".center", ".z_min", ".z_max"],
+            "sdf_properties": [
+                ".bounds -> Bounds3 | None",
+                ".size",
+                ".center",
+                ".x_min",
+                ".x_max",
+                ".y_min",
+                ".y_max",
+                ".z_min",
+                ".z_max",
+            ],
             "bounds_fields": [
                 ".bmin",
                 ".bmax",
@@ -141,14 +176,18 @@ def get_sdk_reference() -> dict[str, Any]:
                 "sdf.smooth_diff(a, b, k)",
                 "sdf.smooth_intersect(a, b, k)",
                 "sdf.union_all(shapes, k=0.0)",
-                "sdf.to_manifold(shape, box=None, *, resolution=None, clip_to_box=None, simplify_tol_mm=None, max_tris=None)",
+                "sdf.to_manifold(shape, box=None, *, resolution=None, clip_to_box=None, simplify_tol_mm=None, max_tris=None, keep_largest_component=False)",
             ],
             "transforms": [
-                ".translate(delta)",
-                ".rotate(angle_deg, axis='z', center=(0,0,0))",
+                ".translate(delta) / .move(dx, dy=0, dz=0) / .at(x, y=0, z=0)",
+                ".rotate(angle_deg, axis='z', center=(0,0,0)) / .rx(deg) / .ry(deg) / .rz(deg)",
+                "sdf.Pos(x, y, z) * sdf.Rot(rx, ry, rz) * shape",
                 ".scale(factor, center=(0,0,0))",
                 ".mirror(axis='x', center=0.0)",
                 ".reflect(axis='x', center=0.0)",
+                ".hollow(wall, *, open_top=True, open_bottom=False, bottom_thickness=None, top_thickness=None, k=0.0)",
+                ".clip(x_min=..., x_max=..., y_min=..., y_max=..., z_min=..., z_max=..., k=0.0) / .flat_bottom(z=0.0) / .flat_top(z)",
+                ".round_edges(radius)",
                 ".shell(thickness)",
                 ".dilate(r)",
                 ".erode(r)",
@@ -156,7 +195,7 @@ def get_sdk_reference() -> dict[str, Any]:
                 ".bend(angle_deg, length, axis='x')",
                 ".taper_z(scale_bottom, scale_top, z0, z1)",
                 ".repeat(spacing, count=None)",
-                ".circular_array(count, center=(0,0))",
+                ".circular_array(count, center=(0,0), *, start_angle=0.0, mode='auto', k=0.0)",
                 ".noise(amplitude_mm=2.0, freq_mm=20.0, seed=0)",
             ],
         },
@@ -227,6 +266,10 @@ def format_sdk_reference_markdown(ref: Mapping[str, Any] | None = None) -> str:
     ]
     for item in data["profiles_2d_to_3d"]:
         lines.append(f"- `{item['signature']}` — {item['summary']}")
+
+    lines.extend(["", "## `build123d`-Style Ergonomics (v2.1)", ""])
+    for item in data.get("build123d_ergonomics", []):
+        lines.append(f"- `{item}`")
 
     lines.extend(["", "## Declarative Spatial Layout & Bounds", ""])
     for item in data["layout_methods"]:

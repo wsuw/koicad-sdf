@@ -1,9 +1,11 @@
-# `koicad-sdf` v2.0
+# `koicad-sdf` v2.1
 
 Standalone, zero-bloat AI-friendly Signed Distance Field (SDF) DSL and watertight `manifold3d 4.0` mesh engine.
 
 > **Documentation**
-> - **用户使用手册（中文完整指南）**: [docs/USER_GUIDE.md](docs/USER_GUIDE.md)
+> - **渐进式学习文档站（类 `build123d` 结构 + 3D 交互预览）**: [docs/index.md](docs/index.md)（本地启动：`uv sync --extra docs && uv run mkdocs serve`）
+> - **实战案例图鉴（Cookbook）**: [docs/cookbook/index.md](docs/cookbook/index.md)
+> - **用户使用手册（中文完整单页版）**: [docs/USER_GUIDE.md](docs/USER_GUIDE.md)
 > - **AI / LLM 编程指南（给 AI 看的最佳实践与避坑）**: [docs/AI_GUIDE.md](docs/AI_GUIDE.md)
 > - **Agent Skill Playbook**: [skills/koicad-sdf/SKILL.md](skills/koicad-sdf/SKILL.md)
 
@@ -42,8 +44,9 @@ def build(sdf, m3d, params, box):
 ### Core Capabilities
 
 - **2D → 3D Primitives (`profiles.py`)**: `revolve(profile_rz, ...)`, `extrude_polygon(points_2d, height, bevel=...)`, `loft_sections(sections, interp="catmull_rom")`.
-- **Conservative `Bounds3` & Declarative Layout (`bounds.py`, `primitives.py`)**: `.bounds`, `.size`, `.center`, `.z_min`, `.z_max`, `.align(...)`, `.center_xy(...)`, `.sit_on(...)`, `.fit_box(...)`, `.tight_bounds(...)`, and `stack_z(...)`.
-- **Accelerated Smooth Mesher (`mesh_engine.py`)**: `float32` vectorized evaluation, two-stage `B=4` coarse-to-fine narrow-band grid sampling with frontier sign-consistency expansion, zero-level-set gradient projection, auto-bounding (`box=None`), and spatial diagnostics on empty-volume errors.
+- **`build123d`-Style Ergonomics (`primitives.py`)**: `with sdf.Part(k=...) as p:` (unified organic SDF + exact `Manifold` booleans, nested `p.on_face(...)` / `p.polar(...)` / `p.grid(...)` / `p.at(...)`), `Pos` / `Rot` / `Align`, `PolarLocations` / `GridLocations` / `Locations`, `.hollow(...)`, `.perforate(...)`, `.attach_to(...)`, `.flat_bottom()`, and seam-safe `.circular_array(..., mode="auto")`.
+- **Conservative `Bounds3` & Declarative Layout (`bounds.py`, `primitives.py`)**: `.bounds`, `.size`, `.center`, `.z_min`, `.z_max`, `.align(...)`, `.center_xy(...)`, `.sit_on(...)`, `.fit_box(...)`, `.tight_bounds(...)`, and `stack(...)` / `stack_z(...)`.
+- **Accelerated Smooth Mesher (`mesh_engine.py`)**: `float32` vectorized evaluation with per-chunk DAG subexpression memoization, two-stage `B=4` coarse-to-fine narrow-band grid sampling with frontier sign-consistency expansion, zero-level-set gradient projection, auto-bounding (`box=None`), and connected-component diagnostics.
 - **Hardened Sandbox (`sandbox.py`)**: AST whitelist, operator/collection/DAG-cost/wall-clock guards, read-only `_SafeSDF3` / `_SafeBounds3` / `_SafeManifold` / `_SafeCrossSection` proxies, resolution cap `160`.
 - **Zero-Dep Exporters (`exporters.py`)**: Pure-Python binary glTF 2.0 (`.glb`, auto-converted to meters & `+Y` up with angle-weighted smooth normals), binary `.stl` (`mm, +Z up`), and ASCII `.obj` (`mm, +Z up`).
 - **Single-Source AI Docs (`docs.py`) & Benchmark (`bench.py`)**: `get_sdk_reference()`, `format_sdk_reference_markdown()`, `run_benchmark()`.

@@ -3,12 +3,13 @@ from __future__ import annotations
 import math
 import time
 from typing import Any, Sequence
+import warnings as _warnings
 
 import manifold3d as m3d
 import mcubes
 import numpy as np
 
-from .primitives import SDF3
+from .primitives import SDF3, eval_memo_context
 
 _MAX_RESOLUTION = 160
 _MAX_VOXELS = 2_400_000
@@ -148,7 +149,8 @@ def _eval_sdf_chunked_f32(
         return np.empty(0, dtype=np.float32)
 
     if n <= _EVAL_CHUNK_SIZE:
-        vals = np.asarray(sdf(pts), dtype=np.float32)
+        with eval_memo_context():
+            vals = np.asarray(sdf(pts), dtype=np.float32)
         if vals.shape != (n,):
             vals = vals.reshape((n,))
         if raise_on_nonfinite and not np.all(np.isfinite(vals)):
@@ -158,7 +160,8 @@ def _eval_sdf_chunked_f32(
     out = np.empty(n, dtype=np.float32)
     for s0 in range(0, n, _EVAL_CHUNK_SIZE):
         s1 = min(n, s0 + _EVAL_CHUNK_SIZE)
-        chunk = np.asarray(sdf(pts[s0:s1]), dtype=np.float32)
+        with eval_memo_context():
+            chunk = np.asarray(sdf(pts[s0:s1]), dtype=np.float32)
         if chunk.shape != (s1 - s0,):
             chunk = chunk.reshape((s1 - s0,))
         if raise_on_nonfinite and not np.all(np.isfinite(chunk)):
@@ -670,6 +673,7 @@ def _sdf_to_manifold_impl(
     project_steps: int,
     auto_pad_mm: float,
     compute_residuals: bool,
+    keep_largest_component: bool = False,
 ) -> tuple[m3d.Manifold, dict[str, Any]]:
     if not isinstance(sdf, SDF3):
         raise OrganicMeshError(f"Expected SDF3, got {type(sdf).__name__}")
@@ -699,7 +703,13 @@ def _sdf_to_manifold_impl(
     verts = np.empty((0, 3), dtype=np.float64)
     tris = np.empty((0, 3), dtype=np.uint32)
     try:
-        mc_verts, mc_tris = mcubes.marching_cubes(-padded, 0.0)
+        with _warnings.catch_warnings():
+            _warnings.filterwarnings(
+                "ignore",
+                message=r"Setting the shape on a NumPy array has been deprecated.*",
+                category=DeprecationWarning,
+            )
+            mc_verts, mc_tris = mcubes.marching_cubes(-padded, 0.0)
         if len(mc_verts) > 0 and len(mc_tris) > 0:
             verts = np.asarray(mc_verts, dtype=np.float64)
             tris = np.asarray(mc_tris, dtype=np.uint32)
@@ -779,6 +789,27 @@ def _sdf_to_manifold_impl(
             f"Final organic manifold is invalid or empty (status={man.status()}, tris={man.num_tri()})"
         )
 
+    parts = man.decompose()
+    raw_num_components = int(len(parts))
+    part_vols = sorted((float(p.volume()) for p in parts), reverse=True)
+    warnings: list[str] = []
+
+    if raw_num_components > 1:
+        total_vol = sum(part_vols)
+        largest_pct = (100.0 * part_vols[0] / total_vol) if total_vol > 0.0 else 0.0
+        if keep_largest_component:
+            man = max(parts, key=lambda p: float(p.volume()))
+            warnings.append(
+                f"Removed {raw_num_components - 1} disconnected fragment(s) "
+                f"(kept largest component representing {largest_pct:.1f}% of volume)."
+            )
+        else:
+            warnings.append(
+                f"Mesh has {raw_num_components} disconnected components "
+                f"(largest={largest_pct:.1f}% of volume); check thin walls or pass "
+                "keep_largest_component=True."
+            )
+
     mesh = man.to_mesh()
     if mesh.vert_properties.shape[0] == 0 or not np.all(
         np.isfinite(mesh.vert_properties[:, :3])
@@ -794,6 +825,7 @@ def _sdf_to_manifold_impl(
             mean_abs_residual_mm = float(np.mean(res_vals))
             max_abs_residual_mm = float(np.max(res_vals))
 
+    final_num_components = 1 if (keep_largest_component and raw_num_components > 1) else raw_num_components
     stats: dict[str, Any] = {
         "eval_points": int(eval_points),
         "total_voxels": int(total_voxels),
@@ -803,7 +835,10 @@ def _sdf_to_manifold_impl(
         "project_ms": float(project_ms),
         "mean_abs_residual_mm": float(mean_abs_residual_mm),
         "max_abs_residual_mm": float(max_abs_residual_mm),
-        "num_components": int(len(man.decompose())),
+        "num_components": int(final_num_components),
+        "raw_num_components": int(raw_num_components),
+        "component_volumes_mm3": [round(v, 3) for v in part_vols[:16]],
+        "warnings": warnings,
     }
     return man, stats
 
@@ -821,6 +856,7 @@ def sdf_to_manifold_with_stats(
     narrow_band: bool = True,
     project_steps: int = 2,
     auto_pad_mm: float = 2.0,
+    keep_largest_component: bool = False,
 ) -> tuple[m3d.Manifold, dict[str, Any]]:
     """Evaluate an SDF3 on a bounded millimeter grid and return (Manifold, stats)."""
     return _sdf_to_manifold_impl(
@@ -836,6 +872,7 @@ def sdf_to_manifold_with_stats(
         project_steps=project_steps,
         auto_pad_mm=auto_pad_mm,
         compute_residuals=True,
+        keep_largest_component=keep_largest_component,
     )
 
 
@@ -852,6 +889,7 @@ def sdf_to_manifold(
     narrow_band: bool = True,
     project_steps: int = 2,
     auto_pad_mm: float = 2.0,
+    keep_largest_component: bool = False,
 ) -> m3d.Manifold:
     """Evaluate an SDF3 on a bounded millimeter grid and extract a watertight Manifold."""
     man, _ = _sdf_to_manifold_impl(
@@ -867,6 +905,7 @@ def sdf_to_manifold(
         project_steps=project_steps,
         auto_pad_mm=auto_pad_mm,
         compute_residuals=False,
+        keep_largest_component=keep_largest_component,
     )
     return man
 

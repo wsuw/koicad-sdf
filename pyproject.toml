@@ -1,13 +1,30 @@
 [build-system]
-requires = ["setuptools>=68.0"]
+requires = ["setuptools>=77.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "koicad-sdf"
-version = "2.0.0"
+version = "2.1.0"
 description = "Standalone vectorized NumPy Signed Distance Field (SDF) DSL and watertight manifold3d mesh engine"
 readme = "README.md"
-license = { text = "MIT" }
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [
+    { name = "KOICAD Contributors" },
+]
+keywords = ["sdf", "cad", "3d", "manifold3d", "mesh", "procedural", "parametric", "organic", "tpms", "gyroid"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Manufacturing",
+    "Intended Audience :: Science/Research",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Multimedia :: Graphics :: 3D Modeling",
+    "Topic :: Scientific/Engineering",
+]
 requires-python = ">=3.11,<3.13"
 dependencies = [
     "numpy>=2.0",
@@ -19,6 +36,15 @@ dependencies = [
 dev = [
     "pytest>=8.0",
 ]
+docs = [
+    "mkdocs-material>=9.5",
+]
+
+[project.urls]
+Homepage = "https://github.com/wsuw/koicad-sdf"
+Repository = "https://github.com/wsuw/koicad-sdf"
+Documentation = "https://wsuw.github.io/koicad-sdf/"
+Issues = "https://github.com/wsuw/koicad-sdf/issues"
 
 [project.scripts]
 koicad-sdf = "koicad_sdf.cli:main"

@@ -1,0 +1,93 @@
+site_name: koicad-sdf 学习手册
+site_description: 用极简 Python 代码生成水密 3D 有机与混合模型的渐进式学习文档
+site_url: https://wsuw.github.io/koicad-sdf/
+repo_url: https://github.com/wsuw/koicad-sdf
+repo_name: wsuw/koicad-sdf
+docs_dir: docs
+site_dir: site
+
+theme:
+  name: material
+  language: zh
+  font: false
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: teal
+      accent: deep orange
+      toggle:
+        icon: material/brightness-7
+        name: 切换至深色模式
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: teal
+      accent: deep orange
+      toggle:
+        icon: material/brightness-4
+        name: 切换至浅色模式
+  features:
+    - navigation.tabs
+    - navigation.sections
+    - navigation.top
+    - navigation.footer
+    - navigation.tracking
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+    - content.tabs.link
+
+plugins:
+  - search:
+      lang:
+        - zh
+        - en
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - md_in_html
+  - pymdownx.details
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
+  - pymdownx.tabbed:
+      alternate_style: true
+  - pymdownx.emoji:
+      emoji_index: !!python/name:material.extensions.emoji.twemoji
+      emoji_generator: !!python/name:material.extensions.emoji.to_svg
+  - tables
+  - toc:
+      permalink: true
+
+extra_css:
+  - assets/extra.css
+
+extra_javascript:
+  - path: https://ajax.googleapis.com/ajax/libs/model-viewer/3.5.0/model-viewer.min.js
+    type: module
+
+nav:
+  - 首页: index.md
+  - 渐进学习:
+      - 第一阶段 · 零基础入门:
+          - 第 1 课：1 行代码造出第一个 3D 物体: learn/01_first_shape.md
+          - 第 2 课：认识 8 种基础积木: learn/02_basic_shapes.md
+          - 第 3 课：拼接、挖洞与“魔法融合” k: learn/03_booleans_and_blending.md
+          - 第 4 课：移动、旋转与自动对齐: learn/04_move_rotate_align.md
+      - 第二阶段 · 搭积木式组装:
+          - 第 5 课：不用算坐标——自动贴合与堆叠: learn/05_attach_and_stack.md
+          - 第 6 课：一排与一圈——批量阵列: learn/06_patterns_and_arrays.md
+          - 第 7 课：用 Part 组织作品与锐边打孔: learn/07_part_and_exact_holes.md
+      - 第三阶段 · 有机曲面与仿生:
+          - 第 8 课：画轮廓转成器皿 + 一行掏空: learn/08_revolve_and_hollow.md
+          - 第 9 课：异形板、扭转放样与 3D 样条管: learn/09_polygon_loft_and_tubes.md
+          - 第 10 课：仿生镂空晶格与空间变形: learn/10_lattices_and_warping.md
+  - 案例图鉴:
+      - Cookbook 精选案例（含 3D 预览）: cookbook/index.md
+  - API 与排错:
+      - API 完整速查手册: reference/api.md
+      - 质检诊断、性能与避坑: reference/troubleshooting.md
+      - AI / LLM 编程指南: AI_GUIDE.md
+      - 中文单页总览手册: USER_GUIDE.md

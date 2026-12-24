@@ -1,7 +1,7 @@
-# `koicad-sdf` v2.0 用户使用手册（User Guide）
+# `koicad-sdf` v2.1 用户使用手册（User Guide）
 
 > 面向开发者、设计师与硬件/家居创作者的独立参数化有机 3D 建模引擎使用手册。  
-> 如果你是 AI Agent / LLM，或正在编写 System Prompt / Skill，请直接阅读专用的 **[AI 编程指南（AI_GUIDE.md）](AI_GUIDE.md)** 与 **[Agent Skill（SKILL.md）](../skills/koicad-sdf/SKILL.md)**，或运行 `uv run koicad-sdf doc --format markdown`。
+> 如果你是 AI Agent / LLM，或正在编写 System Prompt / Skill，请直接阅读专用的 **[AI 编程指南（AI_GUIDE.md）](AI_GUIDE.md)** 与仓库根目录的 `skills/koicad-sdf/SKILL.md`，或运行 `uv run koicad-sdf doc --format markdown`。
 
 ---
 
