@@ -8,7 +8,7 @@
 
 **核心知识点**：`extrude_polygon(bevel=...)`、`with sdf.Part(k=3.5)`、`p.on_face(...)`、`p.locations(...)`、`sdf.exact_cylinder`。
 
-- **实测指标**（`res=88`）：耗时 `0.13 s` ｜ `2,370` 三角面 ｜ 平均残差 `0.0079 mm` ｜ `num_components = 1` ｜ 水密 ✅
+- **实测指标**（`res=88`）：耗时 `0.33 s` ｜ `4,870` 三角面 ｜ 平均残差 `0.0047 mm` ｜ `num_components = 1` ｜ 水密 ✅
 
 === "Cycles 渲染图"
 
@@ -32,7 +32,7 @@ def build(sdf, m3d, params, box):
         with p.on_face(plate, "top", offset=-2.0):
             p.add(boss)
 
-        with p.on_face(plate, "bottom", offset=-2.0):
+        with p.on_face(plate, "bottom", offset=2.0):
             p.sub(sdf.exact_cylinder(8.5, 44.0, align=(sdf.Align.CENTER, sdf.Align.CENTER, sdf.Align.MIN), quality=48))
             with p.locations(sdf.Locations((-30.0, -10.0, 0.0), (30.0, -10.0, 0.0), (-30.0, 14.0, 0.0))):
                 p.sub(sdf.exact_cylinder(4.2, 24.0, align=(sdf.Align.CENTER, sdf.Align.CENTER, sdf.Align.MIN), quality=36))

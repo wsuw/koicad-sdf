@@ -946,7 +946,32 @@ class SDF3:
                 return fn((p - c32) * inv_s32 + c32) * min_s
             return fn((p - c64) * inv_s64 + c64) * min_s
 
-        return SDF3(_eval, transform_bounds_scale(self._bounds, s64, c64))
+        exact_trim = None
+        if self._exact_trim is not None:
+            prev_loose, prev_planes = self._exact_trim
+            scaled_planes: list[tuple[tuple[float, float, float], float]] = []
+            for n, off in prev_planes:
+                n_vec = np.array(n, dtype=np.float64)
+                n_raw = n_vec * inv_s64
+                n_norm = float(np.linalg.norm(n_raw))
+                if n_norm > 1e-12:
+                    n_new = n_raw / n_norm
+                    off_new = (
+                        float(off)
+                        - float(np.dot(n_vec, c64))
+                        + float(np.dot(n_raw, c64))
+                    ) / n_norm
+                    scaled_planes.append(
+                        ((float(n_new[0]), float(n_new[1]), float(n_new[2])), float(off_new))
+                    )
+            if scaled_planes:
+                exact_trim = (prev_loose.scale(s64, center=c64), tuple(scaled_planes))
+
+        return SDF3(
+            _eval,
+            transform_bounds_scale(self._bounds, s64, c64),
+            _exact_trim=exact_trim,
+        )
 
     def mirror(self, axis: str | int = "x", center: float = 0.0) -> SDF3:
         idx = _axis_index(axis)

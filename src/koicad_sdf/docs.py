@@ -1,4 +1,4 @@
-"""Single-source AI/LLM SDK reference for ``koicad_sdf`` v2.1."""
+"""Single-source AI/LLM SDK reference for ``koicad_sdf``."""
 
 from __future__ import annotations
 
@@ -49,14 +49,16 @@ def build(sdf, m3d, params, box):
 
 
 def get_sdk_reference() -> dict[str, Any]:
-    """Return the structured, single-source AI/LLM SDK reference for ``koicad_sdf`` v2.1."""
+    """Return the structured, single-source AI/LLM SDK reference for ``koicad_sdf``."""
     return {
         "engine": {
             "name": "koicad-sdf",
             "version": __version__,
             "mesher": (
-                "float32 two-stage B=4 narrow-band Marching Cubes + "
-                "zero-level-set gradient projection + connected-component diagnostics -> manifold3d 4.0 watertight Manifold"
+                "float32 two-stage B=4 narrow-band Marching Cubes (up to 8M voxels at res<=256) + "
+                "crease-safe tangential relaxation + zero-level-set gradient projection + "
+                "analytic trim_by_plane for clip/flat_bottom/flat_top + connected-component diagnostics "
+                "-> manifold3d 4.0 watertight Manifold"
             ),
             "max_resolution": 256,
         },
@@ -65,7 +67,10 @@ def get_sdk_reference() -> dict[str, Any]:
             "up_axis": "+Z",
             "sdf_sign": "negative inside, positive outside (f(p) < 0 inside, f(p) == 0 surface)",
             "box_optional": True,
-            "gltf_export": "meters, +Y up (auto-converted on .glb export; .stl and .obj stay mm, +Z up)",
+            "gltf_export": (
+                "meters, +Y up (auto-converted on .glb export with crease-aware normal splitting "
+                "and gated analytic SDF gradient normals; .stl and .obj stay mm, +Z up)"
+            ),
         },
         "script_signature": "def build(sdf, m3d, params, box) -> SDF3 | Part | m3d.Manifold",
         "allowed_imports": sorted(ALLOWED_SDF_IMPORTS),
@@ -101,7 +106,7 @@ def get_sdk_reference() -> dict[str, Any]:
         ],
         "profiles_2d_to_3d": [
             {
-                "signature": "sdf.revolve(profile_rz, *, close_to_axis=True, smooth_profile=False, samples_per_seg=6, center=(0,0,0))",
+                "signature": "sdf.revolve(profile_rz, *, close_to_axis=True, smooth_profile=False, samples_per_seg=6, center=(0,0,0), align=None)",
                 "summary": (
                     "Revolve 2D (r, z) points (r >= 0) around +Z. "
                     "close_to_axis=True closes an open outer contour to r=0; "
@@ -109,11 +114,11 @@ def get_sdk_reference() -> dict[str, Any]:
                 ),
             },
             {
-                "signature": "sdf.extrude_polygon(points_2d, height, *, bevel=0.0, center=(0,0,0))",
+                "signature": "sdf.extrude_polygon(points_2d, height, *, bevel=0.0, center=(0,0,0), align=None)",
                 "summary": "Exact 2D (x, y) polygon extruded along Z with optional outer-preserving rounded bevel.",
             },
             {
-                "signature": "sdf.loft_sections(sections, *, interp='catmull_rom', center=(0,0,0))",
+                "signature": "sdf.loft_sections(sections, *, interp='catmull_rom', center=(0,0,0), align=None)",
                 "summary": (
                     "Frame-first loft across 2+ strictly increasing Z sections. Each section dict has "
                     "'z' + one shape key ('circle': r, 'ellipse': (rx, ry), 'rect': (wx, wy) [+ 'radius'], "
@@ -232,7 +237,7 @@ def get_sdk_reference() -> dict[str, Any]:
             "decompose",
         ],
         "sandbox_rules": [
-            "Define top-level def build(sdf, m3d, params, box): returning an SDF3 or m3d.Manifold.",
+            "Define top-level def build(sdf, m3d, params, box): returning an SDF3, Part, or m3d.Manifold.",
             "Only 'math' and 'typing' may be imported; no while loops, class defs, dunder access, or attribute mutation.",
             "Resolution is capped at 256 (narrow-band up to 8M voxels); profile_rz / extrude_polygon <= 256 pts; loft_sections <= 32 sections; SDF DAG cost <= 1024.",
             "All SDF3, Bounds3, Manifold, and CrossSection objects are read-only sandbox proxies; never call SDF3 directly.",
@@ -267,7 +272,7 @@ def format_sdk_reference_markdown(ref: Mapping[str, Any] | None = None) -> str:
     for item in data["profiles_2d_to_3d"]:
         lines.append(f"- `{item['signature']}` — {item['summary']}")
 
-    lines.extend(["", "## `build123d`-Style Ergonomics (v2.1)", ""])
+    lines.extend(["", "## `build123d`-Style Ergonomics", ""])
     for item in data.get("build123d_ergonomics", []):
         lines.append(f"- `{item}`")
 

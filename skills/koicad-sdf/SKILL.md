@@ -38,7 +38,7 @@ Use this skill whenever the user wants to generate or edit a **watertight organi
           with p.polar(radius=30.0, count=6, start_angle=30.0):
               p.add(feature, k=3.0)
       p.flat_bottom(0.0)
-      with p.on_face(body, "bottom", offset=-2.0):
+      with p.on_face(body, "bottom", offset=2.0):
           p.sub(sdf.exact_cylinder(8.0, 30.0, align=(sdf.Align.CENTER, sdf.Align.CENTER, sdf.Align.MIN)))
   return p
   ```
@@ -59,5 +59,5 @@ Use this skill whenever the user wants to generate or edit a **watertight organi
 
 ## 3. Coordinate Export Contract
 
-- `.glb`: automatically converted to glTF 2.0 **(meters, `+Y` up)** with smooth angle-weighted vertex normals (ready for Three.js / R3F / Blender / `<model-viewer>`).
+- `.glb`: automatically converted to glTF 2.0 **(meters, `+Y` up)** with crease-aware smooth normals (`crease_angle_deg=35.0`) and gated analytic SDF gradient normals (ready for Three.js / R3F / Blender / `<model-viewer>`).
 - `.stl` / `.obj`: preserved in native CAD **(millimeters, `+Z` up)** (ready for 3D printing slicers).

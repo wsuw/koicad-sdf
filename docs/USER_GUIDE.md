@@ -1,4 +1,4 @@
-# `koicad-sdf` v2.1 用户使用手册（User Guide）
+# `koicad-sdf` v2.3 用户使用手册（User Guide）
 
 > 面向开发者、设计师与硬件/家居创作者的独立参数化有机 3D 建模引擎使用手册。  
 > 如果你是 AI Agent / LLM，或正在编写 System Prompt / Skill，请直接阅读专用的 **[AI 编程指南（AI_GUIDE.md）](AI_GUIDE.md)** 与仓库根目录的 `skills/koicad-sdf/SKILL.md`，或运行 `uv run koicad-sdf doc --format markdown`。
@@ -11,7 +11,7 @@
 
 - **三项核心依赖**：仅依赖 `numpy>=2.0`、`manifold3d>=4.0.0,<5`、`PyMCubes>=0.1.6`（装包约 2–5 秒，**不依赖 Blender、OCCT、Trimesh 或 GPU**）。
 - **100% 保证水密流形**：内置 `float32` 粗精两阶段窄带求值 + 表面梯度零等值面投影 + `manifold3d 4.0` 自动缝合与兜底，输出可直接用于 3D 打印、Web Three.js / R3F 渲染、Blender Cycles 棚拍及跨引擎布尔裁切。
-- **类 `build123d` 的语义化建模**：引入保守包围盒追踪（`Bounds3`）、声明式排版（`stack_z` / `sit_on` / `align` / `fit_box`）与 2D→3D 高频原语（`revolve` / `extrude_polygon` / `loft_sections`），彻底告别手算中心坐标和球柱硬拼。
+- **声明式语义化建模**：引入保守包围盒追踪（`Bounds3`）、声明式排版（`stack` / `stack_z` / `sit_on` / `attach_to` / `align` / `fit_box`）、`with sdf.Part()` 装配工作台与 2D→3D 高频原语（`revolve` / `extrude_polygon` / `loft_sections`），彻底告别手算中心坐标和球柱硬拼。
 - **内置安全沙箱**：支持在受限 AST + `sys.settrace` 沙箱中安全执行 AI 生成的 3D 脚本。
 
 ---
@@ -48,7 +48,7 @@ koicad-sdf = { path = "../koicad-sdf", editable = true }
 |---|---|
 | 内部建模单位与朝向 | 毫米（`mm`），右手坐标系，**`+Z` 朝上** |
 | SDF 符号约定 | **内部 `< 0`、表面 `== 0`、外部 `> 0`** |
-| `.glb` 导出坐标系 | 自动转换为标准 glTF 2.0：**米（`m`）、`+Y` 朝上**（`(x/1000, z/1000, -y/1000)`），自带角度加权平滑法线 |
+| `.glb` 导出坐标系 | 自动转换为标准 glTF 2.0：**米（`m`）、`+Y` 朝上**（`(x/1000, z/1000, -y/1000)`），自带折痕感知法线拆分与解析 SDF 梯度平滑法线 |
 | `.stl` / `.obj` 导出坐标系 | 保持原始 CAD 坐标：**毫米（`mm`）、`+Z` 朝上**（直接进切片软件） |
 
 ---
@@ -145,10 +145,10 @@ export_glb(manifold, "out/lamp.glb")
 
 | 参数 | 默认值 | 建议用法 |
 |---|---|---|
-| `resolution` | `72`（最高 `160`） | 草图预览 `48–64`；高质量展示/打印 `96–128`；微细晶格 `128–160` |
+| `resolution` | `72`（最高 `256`） | 草图预览 `48–64`；高质量展示/打印 `96–128`；微细晶格/大件高精 `144–256`（窄带上限 800 万体素） |
 | `narrow_band` | `True` | `float32` 粗精两阶段窄带采样 + 前沿符号一致性扩展，跳过 40%–65% 空白体素且零接缝 |
-| `project_steps` | `2` | 表面阻尼牛顿梯度投影，平均表面残差降低 **~260×**；追求极致速度时可设为 `0` |
-| `simplify_tol_mm` | `0.15` | 保持水密下的网格简化容差；想要最高保真度可设为 `0.05` 或 `0.0` |
+| `project_steps` | `2` | 锐边保护切向拉普拉斯松弛 + 表面阻尼牛顿梯度投影，平均表面残差降低 **~260×**；追求极致速度时可设为 `0` |
+| `simplify_tol_mm` | `0.05` | 保持水密下的网格简化容差；想要最高保真度可设为 `0.0` |
 | `max_tris` | `40_000` | 三角面数上限保护（游戏/Web 可压至 `15_000`） |
 | `clip_to_box` | `False` | 设为 `True` 时用 `manifold3d` 精确裁齐包围盒 6 个平面（TPMS 晶格必备） |
 

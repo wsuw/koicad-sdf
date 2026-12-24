@@ -3994,7 +3994,7 @@ def _execute_sdf_script_with_sdf(
                     max_tris=max_tris,
                     narrow_band=narrow_band,
                     project_steps=project_steps,
-                    keep_largest_component=bool(keep_largest_component),
+                    keep_largest_component=bool(keep_largest_component) if not exact_ops else False,
                 )
             except RecursionError as exc:
                 raise SdfSandboxViolationError(
@@ -4026,12 +4026,39 @@ def _execute_sdf_script_with_sdf(
             max_tris=max_tris,
         )
         parts = final_man.decompose()
-        if keep_largest_component and len(parts) > 1:
+        raw_num = int(len(parts))
+        part_vols = sorted((float(p.volume()) for p in parts), reverse=True)
+        warnings_list: list[str] = list(stats.get("warnings", []))
+        if exact_ops:
+            warnings_list = [
+                w
+                for w in warnings_list
+                if not (w.startswith("Mesh has ") or w.startswith("Removed "))
+            ]
+            if raw_num > 1:
+                total_vol = sum(part_vols)
+                largest_pct = (100.0 * part_vols[0] / total_vol) if total_vol > 0.0 else 0.0
+                if keep_largest_component:
+                    final_man = max(parts, key=lambda p: float(p.volume()))
+                    parts = [final_man]
+                    warnings_list.append(
+                        f"Removed {raw_num - 1} disconnected fragment(s) "
+                        f"(kept largest component representing {largest_pct:.1f}% of volume)."
+                    )
+                else:
+                    warnings_list.append(
+                        f"Mesh has {raw_num} disconnected components "
+                        f"(largest={largest_pct:.1f}% of volume); check thin walls or pass "
+                        "keep_largest_component=True."
+                    )
+            stats["raw_num_components"] = raw_num
+            stats["component_volumes_mm3"] = [round(v, 3) for v in part_vols[:16]]
+        elif keep_largest_component and raw_num > 1:
             final_man = max(parts, key=lambda p: float(p.volume()))
             parts = [final_man]
-        stats.setdefault("warnings", [])
+        stats["warnings"] = warnings_list
         stats["num_components"] = int(len(parts))
-        stats.setdefault("raw_num_components", int(len(parts)))
+        stats.setdefault("raw_num_components", raw_num)
         return final_man, stats, organic_sdf
 
     if isinstance(result, (_SafeSDF3, SDF3)):

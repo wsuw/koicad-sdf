@@ -107,3 +107,21 @@ def test_sdf_to_manifold_emits_no_pymcubes_deprecation_warning() -> None:
     assert man.num_tri() > 0
     dep_warnings = [w for w in caught if issubclass(w.category, DeprecationWarning)]
     assert dep_warnings == [], f"Unexpected DeprecationWarnings: {[str(w.message) for w in dep_warnings]}"
+
+
+def test_hybrid_bracket_example_through_holes_pierce_bottom() -> None:
+    from pathlib import Path
+
+    script = (
+        Path(__file__).resolve().parent.parent / "examples" / "01_hybrid_bracket.py"
+    ).read_text(encoding="utf-8")
+    man, stats = execute_sdf_script_with_stats(script, resolution=64)
+    assert stats["num_components"] == 1
+    assert stats["warnings"] == []
+    # Every mounting hole & center bore must pierce cleanly through z=0..2 (no blind bottom skin)
+    for hx, hy in ((0.0, 0.0), (-30.0, -10.0), (30.0, -10.0), (-30.0, 14.0)):
+        probe = m3d.Manifold.cube((2.0, 2.0, 2.5), True).translate((hx, hy, 1.0))
+        assert (man ^ probe).volume() == pytest.approx(0.0, abs=1e-3), (
+            f"Expected through-hole at ({hx}, {hy}) to pierce bottom cleanly"
+        )
+

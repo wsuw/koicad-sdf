@@ -21,7 +21,7 @@ def build(sdf, m3d, params, box):
             p.add(boss)
 
         # Precision B-Rep-like cuts via exact_cylinder inside the same Part
-        with p.on_face(plate, "bottom", offset=-2.0):
+        with p.on_face(plate, "bottom", offset=2.0):
             p.sub(
                 sdf.exact_cylinder(
                     8.5, 44.0,

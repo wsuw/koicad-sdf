@@ -1,4 +1,4 @@
-# `koicad-sdf` v2.1
+# `koicad-sdf` v2.3
 
 Standalone, zero-bloat AI-friendly Signed Distance Field (SDF) DSL and watertight `manifold3d 4.0` mesh engine.
 
@@ -52,9 +52,9 @@ def build(sdf, m3d, params, box):
 - **2D → 3D Primitives (`profiles.py`)**: `revolve(profile_rz, ...)`, `extrude_polygon(points_2d, height, bevel=...)`, `loft_sections(sections, interp="catmull_rom")`.
 - **`build123d`-Style Ergonomics (`primitives.py`)**: `with sdf.Part(k=...) as p:` (unified organic SDF + exact `Manifold` booleans, nested `p.on_face(...)` / `p.polar(...)` / `p.grid(...)` / `p.at(...)`), `Pos` / `Rot` / `Align`, `PolarLocations` / `GridLocations` / `Locations`, `.hollow(...)`, `.perforate(...)`, `.attach_to(...)`, `.flat_bottom()`, and seam-safe `.circular_array(..., mode="auto")`.
 - **Conservative `Bounds3` & Declarative Layout (`bounds.py`, `primitives.py`)**: `.bounds`, `.size`, `.center`, `.z_min`, `.z_max`, `.align(...)`, `.center_xy(...)`, `.sit_on(...)`, `.fit_box(...)`, `.tight_bounds(...)`, and `stack(...)` / `stack_z(...)`.
-- **Accelerated Smooth Mesher (`mesh_engine.py`)**: `float32` vectorized evaluation with per-chunk DAG subexpression memoization, two-stage `B=4` coarse-to-fine narrow-band grid sampling with frontier sign-consistency expansion, zero-level-set gradient projection, auto-bounding (`box=None`), and connected-component diagnostics.
-- **Hardened Sandbox (`sandbox.py`)**: AST whitelist, operator/collection/DAG-cost/wall-clock guards, read-only `_SafeSDF3` / `_SafeBounds3` / `_SafeManifold` / `_SafeCrossSection` proxies, resolution cap `160`.
-- **Zero-Dep Exporters (`exporters.py`)**: Pure-Python binary glTF 2.0 (`.glb`, auto-converted to meters & `+Y` up with angle-weighted smooth normals), binary `.stl` (`mm, +Z up`), and ASCII `.obj` (`mm, +Z up`).
+- **Accelerated High-Quality Mesher (`mesh_engine.py`)**: `float32` vectorized evaluation with per-chunk DAG subexpression memoization, two-stage `B=4` coarse-to-fine narrow-band grid sampling (up to 8M voxels at `resolution <= 256`) with frontier sign-consistency expansion, crease-safe tangential Laplacian relaxation + fold-guarded zero-level-set gradient projection, analytic `manifold3d.Manifold.trim_by_plane` for `clip()`/`flat_bottom()`/`flat_top()`, default `simplify_tol_mm=0.05`, auto-bounding (`box=None`), and connected-component diagnostics.
+- **Hardened Sandbox (`sandbox.py`)**: AST whitelist, operator/collection/DAG-cost/wall-clock guards, read-only `_SafeSDF3` / `_SafeBounds3` / `_SafeManifold` / `_SafeCrossSection` proxies, resolution cap `256`.
+- **Zero-Dep Exporters (`exporters.py`)**: Pure-Python binary glTF 2.0 (`.glb`, auto-converted to meters & `+Y` up) and ASCII `.obj` (`mm, +Z up`) with crease-aware normal splitting (`crease_angle_deg=35.0`) and 4-gate analytic SDF gradient normals (`analytic_normals=True`), plus binary `.stl` (`mm, +Z up`).
 - **Single-Source AI Docs (`docs.py`) & Benchmark (`bench.py`)**: `get_sdk_reference()`, `format_sdk_reference_markdown()`, `run_benchmark()`.
 
 ## CLI Commands

@@ -260,3 +260,47 @@ def test_export_glb_analytic_sdf_normals_improve_curved_accuracy_safely(tmp_path
     assert float(np.min(bore_dots)) > 0.99
 
 
+def test_sdf3_scale_and_fit_box_preserve_exact_trim_plane() -> None:
+    box = {"min": (-50.0, -50.0, 0.0), "max": (50.0, 50.0, 100.0)}
+    fitted = ksdf.sphere(40.0, center=(0.0, 0.0, 10.0)).flat_bottom(0.0).fit_box(box, anchor_z="min")
+    man, stats = ksdf.sdf_to_manifold_with_stats(fitted, resolution=48)
+    assert stats["num_components"] == 1
+    bb = man.bounding_box()
+    assert bb[2] == pytest.approx(0.0, abs=1e-4)
+
+    # Non-uniform scale around a non-zero center must also transform exact trim planes accurately
+    scaled = (
+        ksdf.sphere(30.0, center=(0.0, 0.0, 10.0))
+        .flat_bottom(5.0)
+        .scale((1.0, 1.0, 2.0), center=(0.0, 0.0, 2.0))
+    )
+    man_s, stats_s = ksdf.sdf_to_manifold_with_stats(scaled, resolution=48)
+    assert stats_s["num_components"] == 1
+    # z_min = 2.0 + (5.0 - 2.0) * 2.0 = 8.0
+    assert man_s.bounding_box()[2] == pytest.approx(8.0, abs=1e-4)
+
+
+def test_part_exact_ops_split_reports_disconnected_components_warning() -> None:
+    script = """
+def build(sdf, m3d, params, box):
+    with sdf.Part() as p:
+        p.add(sdf.box(80.0, 20.0, 20.0, align=(sdf.Align.CENTER, sdf.Align.CENTER, sdf.Align.MIN)))
+        p.sub(sdf.exact_box(10.0, 40.0, 40.0, center=(0.0, 0.0, 10.0)))
+    return p
+"""
+    man, stats = ksdf.execute_sdf_script_with_stats(script, resolution=36)
+    assert man.status() == m3d.Error.NoError
+    assert stats["num_components"] == 2
+    assert stats["raw_num_components"] == 2
+    assert any("disconnected" in w.lower() for w in stats["warnings"])
+
+    man_kept, stats_kept = ksdf.execute_sdf_script_with_stats(
+        script, resolution=36, keep_largest_component=True
+    )
+    assert man_kept.status() == m3d.Error.NoError
+    assert stats_kept["num_components"] == 1
+    assert stats_kept["raw_num_components"] == 2
+    assert any("removed" in w.lower() for w in stats_kept["warnings"])
+
+
+

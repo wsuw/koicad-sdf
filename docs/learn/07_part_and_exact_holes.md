@@ -60,8 +60,9 @@ def build(sdf, m3d, params, box):
         with p.on_face(plate, "top", offset=-2.0):
             p.add(boss)
 
-        # 用 exact_cylinder 在底面向上精准钻出中心通孔和 3 个安装孔
-        with p.on_face(plate, "bottom", offset=-2.0):
+        # 用 exact_cylinder 在底面外侧 2mm 处向上精准钻穿中心通孔和 3 个安装孔
+        # （on_face 的 offset 沿面外法线方向，bottom 面为 -Z，因此 offset=2.0 表示低于底面 2mm）
+        with p.on_face(plate, "bottom", offset=2.0):
             p.sub(sdf.exact_cylinder(8.5, 44.0, align=(sdf.Align.CENTER, sdf.Align.CENTER, sdf.Align.MIN), quality=48))
             with p.locations(sdf.Locations((-30.0, -10.0, 0.0), (30.0, -10.0, 0.0), (-30.0, 14.0, 0.0))):
                 p.sub(sdf.exact_cylinder(4.2, 24.0, align=(sdf.Align.CENTER, sdf.Align.CENTER, sdf.Align.MIN), quality=36))

@@ -1,4 +1,4 @@
-# `koicad-sdf` v2.1 AI / LLM 建模编程指南（AI Guide）
+# `koicad-sdf` v2.3 AI / LLM 建模编程指南（AI Guide）
 
 > **本文档专为 AI Agent / LLM 设计**。目标是让模型在写有机 3D 造型时，获得与 `build123d` 一致的**空间确定性、声明式语法糖、一次通过率与美学完成度**。  
 > 在运行时可通过 `uvx --from koicad-sdf koicad-sdf doc --format json`、`koicad_sdf.get_sdk_reference()` 或 MCP 工具 `koicad_sdf_docs` 拉取机器可读契约。
@@ -32,7 +32,7 @@
 
 ## 1. 铁律（先记牢这 6 条，避开 90% 错误）
 
-1. **脚本入口签名固定**：必须定义顶层 `def build(sdf, m3d, params, box):`，返回 `SDF3` 或 `m3d.Manifold`。
+1. **脚本入口签名固定**：必须定义顶层 `def build(sdf, m3d, params, box):`，返回 `SDF3`、`Part` 或 `m3d.Manifold`。
 2. **单位与朝向**：毫米（`mm`）、右手 **`+Z` 朝上**；在 KOICAD `coordinate_space="local"` 中，传入的 `box` 为 `min=(-sx/2, -sy/2, 0)`、`max=(+sx/2, +sy/2, sz)`，`Z = 0` 即底面接触面。
 3. **优先使用 `v2.1` 声明式语法，不要手算坐标与内腔轮廓**：
    - 开口腔体/灯罩/碗杯：直接用 **`.hollow(wall, open_top=True, bottom_thickness=...)`**，不再手写两套内外轮廓；
@@ -127,7 +127,7 @@ def build(sdf, m3d, params, box):
 
 - **允许导入**：仅 `math`（不含 `factorial/comb/perm/prod/lcm/sumprod`）与 `typing`；禁止 `numpy`、`os`、`sys`、`bpy`、`build123d`、`while`、`class`、双下划线/单下划线私有属性。
 - **数量与算力上限**：
-  - `resolution`：`12..160`（日常 `64–96` 性价比最高，超精细特写可用 `112–144`）
+  - `resolution`：`12..256`（窄带模式体素上限 800 万；日常 `64–96` 性价比最高，超精细特写 `112–144`，大件高精 `160–256`）
   - 轮廓/多边形点数：`<= 256`；`loft_sections` 截面数：`<= 32`；`stack_z`/`union_all` 子项：`<= 256`
   - SDF DAG 总成本：`_MAX_SDF_NODES = 1024`（多边形/旋转体按实际展开边数计费）
   - `sdf.to_manifold()` 最多调用 `16` 次；`.tight_bounds()` 最多调用 `16` 次（分辨率上限 `32`）

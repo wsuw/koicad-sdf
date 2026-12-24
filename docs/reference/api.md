@@ -1,4 +1,4 @@
-# API 完整速查手册（v2.1）
+# API 完整速查手册（v2.3）
 
 运行时也可以随时通过 `uv run koicad-sdf doc --format markdown` 或 `koicad_sdf.get_sdk_reference()` 拉取机器可读的实时契约。
 
@@ -13,7 +13,7 @@
 | `sdf.Locations` | `Locations(p1, p2, ...) * shape`（2D/3D 点或 `Transform` 列表） |
 | `sdf.PolarLocations` | `PolarLocations(radius, count, start_angle=0.0, *, angle=360.0, rotate=True, center=(0,0,0))` |
 | `sdf.GridLocations` | `GridLocations(x_spacing, y_spacing, x_count, y_count, *, z=0.0, center=(0,0), align=(CENTER, CENTER))` |
-| `sdf.Part` | `with sdf.Part(k=0.0) as p:`，支持 `p.add` / `p.sub` (`.cut`) / `p.intersect` (`.keep`)，自动兼容有机 `SDF3` 与精确 `Manifold` |
+| `sdf.Part` | `with sdf.Part(k=0.0) as p:`，支持 `p.add` / `p.sub` (`.cut`) / `p.intersect` (`.keep`) / `p.clip` / `p.flat_bottom` / `p.flat_top`，自动兼容有机 `SDF3` 与精确 `Manifold` |
 | `Part` 局部上下文 | `p.on_face(target, side, offset=0.0)`、`p.polar(...)`、`p.grid(...)`、`p.at(x, y, z)`、`p.locations(loc)` |
 | `Part` 输出 | 直接 `return p`（自动网格化 + 精确布尔）、`p.result`（纯 `SDF3`）或 `p.to_manifold(...)` |
 
