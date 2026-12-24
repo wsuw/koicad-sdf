@@ -20,8 +20,13 @@ from koicad_sdf import (
 
 
 def test_package_exposes_version() -> None:
+    import tomllib
+    from pathlib import Path
+
+    pyproject = tomllib.loads((Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(encoding="utf-8"))
+    expected = pyproject["project"]["version"]
     assert hasattr(ksdf, "__version__")
-    assert ksdf.__version__ == "2.2.0"
+    assert ksdf.__version__ == expected
     assert get_sdk_reference()["engine"]["version"] == ksdf.__version__
 
 
