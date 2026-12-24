@@ -21,7 +21,7 @@ from koicad_sdf import (
 
 def test_package_exposes_version() -> None:
     assert hasattr(ksdf, "__version__")
-    assert ksdf.__version__ == "2.1.0"
+    assert ksdf.__version__ == "2.2.0"
     assert get_sdk_reference()["engine"]["version"] == ksdf.__version__
 
 
@@ -82,7 +82,7 @@ def test_python_m_entrypoint_and_cli_version() -> None:
         check=False,
     )
     assert proc.returncode == 0, f"stderr={proc.stderr}"
-    assert "2.1.0" in proc.stdout
+    assert ksdf.__version__ in proc.stdout
 
 
 def test_all_builtin_sdk_doc_examples_are_single_component_watertight() -> None:

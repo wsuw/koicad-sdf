@@ -1,7 +1,32 @@
 # `koicad-sdf` v2.1 AI / LLM 建模编程指南（AI Guide）
 
 > **本文档专为 AI Agent / LLM 设计**。目标是让模型在写有机 3D 造型时，获得与 `build123d` 一致的**空间确定性、声明式语法糖、一次通过率与美学完成度**。  
-> 在运行时也可通过 `uv run koicad-sdf doc --format json` 或 `koicad_sdf.get_sdk_reference()` 拉取机器可读契约。
+> 在运行时可通过 `uvx --from koicad-sdf koicad-sdf doc --format json`、`koicad_sdf.get_sdk_reference()` 或 MCP 工具 `koicad_sdf_docs` 拉取机器可读契约。
+
+---
+
+## 0. 快速接入 AI 客户端（MCP Server & Agent Skill）
+
+### 接入 MCP Server（推荐给 Claude Desktop / Cursor / Antigravity 等客户端）
+
+无需手动建虚拟环境，在客户端 MCP 配置中加入：
+
+```json
+{
+  "mcpServers": {
+    "koicad-sdf": {
+      "command": "uvx",
+      "args": ["--from", "koicad-sdf[mcp]", "koicad-sdf-mcp"]
+    }
+  }
+}
+```
+
+提供 4 个开箱即用工具：`koicad_sdf_docs`（拉实时契约）、`koicad_sdf_validate`（毫秒级沙箱预检）、`koicad_sdf_build`（编译导出 `.glb`/`.stl`/`.obj` 并返回水密/连通分量/残差诊断）、`koicad_sdf_benchmark`。
+
+### 接入 Agent Skill（推荐给带终端的编程 Agent）
+
+将仓库里的 `skills/koicad-sdf/SKILL.md` 放入 Agent 的 skills 目录，Agent 即可零克隆通过 `uvx --from koicad-sdf koicad-sdf build ...` 建模并自检。
 
 ---
 

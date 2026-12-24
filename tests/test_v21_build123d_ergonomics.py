@@ -200,7 +200,7 @@ def test_disconnected_component_diagnostics_and_keep_largest() -> None:
 
 def test_sdk_docs_reflect_v21_surface() -> None:
     ref = get_sdk_reference()
-    assert ref["engine"]["version"] == "2.1.0"
+    assert ref["engine"]["version"] == ksdf.__version__
     md = format_sdk_reference_markdown(ref)
     for token in ("sdf.Part", "sdf.Pos", "sdf.Align", ".hollow(", "sdf.exact_cylinder", ".attach_to(", "sdf.stack("):
         assert token in md, f"Expected {token!r} in v2.1 SDK markdown reference"

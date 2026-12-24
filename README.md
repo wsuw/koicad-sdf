@@ -62,6 +62,30 @@ def build(sdf, m3d, params, box):
 - `koicad-sdf build <script.py|-> --out <mesh.glb|stl|obj> [--box x0,y0,z0,x1,y1,z1] [--res 96] [--params '{}']`
 - `koicad-sdf doc [--format markdown|json]`
 - `koicad-sdf bench [--compare] [--res 96] [--json]`
+- `koicad-sdf-mcp [--transport stdio|streamable-http|sse]` (requires `pip install "koicad-sdf[mcp]"`)
+
+## Use with AI Agents (MCP Server & Agent Skill)
+
+### Option 1: MCP Server (Claude Desktop, Cursor, Antigravity, Windsurf, etc.)
+
+Add to your MCP client config (zero manual install via `uvx`):
+
+```json
+{
+  "mcpServers": {
+    "koicad-sdf": {
+      "command": "uvx",
+      "args": ["--from", "koicad-sdf[mcp]", "koicad-sdf-mcp"]
+    }
+  }
+}
+```
+
+Exposes 4 tools: `koicad_sdf_docs`, `koicad_sdf_validate`, `koicad_sdf_build`, and `koicad_sdf_benchmark`.
+
+### Option 2: Standalone Agent Skill (`SKILL.md`)
+
+Copy [`skills/koicad-sdf/SKILL.md`](https://github.com/wsuw/koicad-sdf/blob/main/skills/koicad-sdf/SKILL.md) into your coding agent's skills directory (e.g. `~/.gemini/antigravity/skills/koicad-sdf/SKILL.md` or `~/.claude/skills/koicad-sdf/SKILL.md`), so the agent automatically queries `koicad-sdf doc` and builds verified watertight meshes via `uvx --from koicad-sdf koicad-sdf build`.
 
 ## Isolation Contract
 

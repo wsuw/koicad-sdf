@@ -31,7 +31,7 @@ jobs:
         run: uv python install 3.12
 
       - name: Install dependencies
-        run: uv sync --python 3.12 --extra dev
+        run: uv sync --python 3.12 --extra dev --extra mcp
 
       - name: Verify version matches release tag
         if: github.event_name == 'release'
