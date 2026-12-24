@@ -50,8 +50,9 @@ def test_export_glb_stl_obj_valid_headers_and_coords(tmp_path: Path) -> None:
     nrm_acc = gltf["accessors"][nrm_acc_idx]
     idx_acc = gltf["accessors"][idx_acc_idx]
 
-    assert pos_acc["count"] == man.num_vert()
-    assert nrm_acc["count"] == man.num_vert()
+    # With default crease_angle_deg=35, a sharp cube splits its 8 corners into 24 hard-normal vertices
+    assert pos_acc["count"] == 24
+    assert nrm_acc["count"] == 24
     assert idx_acc["count"] == man.num_tri() * 3
     np.testing.assert_allclose(pos_acc["min"], [-0.1, 0.0, -0.05], atol=1e-5)
     np.testing.assert_allclose(pos_acc["max"], [0.1, 0.3, 0.05], atol=1e-5)
@@ -86,8 +87,8 @@ def test_export_glb_stl_obj_valid_headers_and_coords(tmp_path: Path) -> None:
     v_lines = [ln for ln in lines if ln.startswith("v ")]
     vn_lines = [ln for ln in lines if ln.startswith("vn ")]
     f_lines = [ln for ln in lines if ln.startswith("f ")]
-    assert len(v_lines) == man.num_vert()
-    assert len(vn_lines) == man.num_vert()
+    assert len(v_lines) == 24
+    assert len(vn_lines) == 24
     assert len(f_lines) == man.num_tri()
     obj_verts = np.array(
         [[float(tok) for tok in ln.split()[1:4]] for ln in v_lines],

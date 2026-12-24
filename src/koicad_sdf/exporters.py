@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 import struct
 from typing import Sequence
@@ -78,20 +79,159 @@ def _pad4(data: bytes, pad_byte: bytes) -> bytes:
     return data + pad_byte * (4 - rem)
 
 
+def _crease_aware_normals(
+    verts: np.ndarray,
+    faces: np.ndarray,
+    crease_angle_deg: float | None = 35.0,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Compute angle-weighted vertex normals, splitting vertices across sharp creases.
+
+    Faces whose normals differ by <= *crease_angle_deg* share smooth averaged normals
+    (silky organic surfaces), while sharp edges > *crease_angle_deg* (flat bottoms,
+    machined bores, cube corners) split into crisp hard-edge normals with zero
+    dark radial shading bands.
+    """
+    if crease_angle_deg is None or float(crease_angle_deg) >= 180.0:
+        return verts, _angle_weighted_normals(verts, faces), faces
+
+    angle_deg = max(0.0, float(crease_angle_deg))
+    cos_thresh = math.cos(math.radians(angle_deg))
+    # Triangle-inequality fast path: if every incident face is within angle_deg/2
+    # of the vertex average normal, every pair of faces is within angle_deg -> smooth.
+    half_cos_thresh = math.cos(0.5 * math.radians(angle_deg))
+
+    v0 = verts[faces[:, 0]]
+    v1 = verts[faces[:, 1]]
+    v2 = verts[faces[:, 2]]
+
+    e01 = v1 - v0
+    e12 = v2 - v1
+    e20 = v0 - v2
+
+    fn = np.cross(e01, -e20)
+    fn_len = np.linalg.norm(fn, axis=-1, keepdims=True)
+    fn_unit = fn / np.maximum(fn_len, 1e-12)
+
+    l01 = np.maximum(np.linalg.norm(e01, axis=-1), 1e-12)
+    l12 = np.maximum(np.linalg.norm(e12, axis=-1), 1e-12)
+    l20 = np.maximum(np.linalg.norm(e20, axis=-1), 1e-12)
+
+    a0 = np.arccos(np.clip(np.sum(e01 * (-e20), axis=-1) / (l01 * l20), -1.0, 1.0))
+    a1 = np.arccos(np.clip(np.sum(e12 * (-e01), axis=-1) / (l12 * l01), -1.0, 1.0))
+    a2 = np.arccos(np.clip(np.sum(e20 * (-e12), axis=-1) / (l20 * l12), -1.0, 1.0))
+    corner_angles = np.stack((a0, a1, a2), axis=1)  # (F, 3)
+
+    num_v = int(verts.shape[0])
+    num_f = int(faces.shape[0])
+    vnorm = np.zeros((num_v, 3), dtype=np.float64)
+    np.add.at(vnorm, faces[:, 0], fn_unit * a0[:, None])
+    np.add.at(vnorm, faces[:, 1], fn_unit * a1[:, None])
+    np.add.at(vnorm, faces[:, 2], fn_unit * a2[:, None])
+    vn_len = np.linalg.norm(vnorm, axis=-1, keepdims=True)
+    vn_avg = vnorm / np.maximum(vn_len, 1e-12)
+    zero_mask = vn_len[:, 0] <= 1e-12
+    if np.any(zero_mask):
+        vn_avg[zero_mask] = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+
+    flat_v = faces.ravel()  # (3F,)
+    flat_f = np.repeat(np.arange(num_f, dtype=np.int64), 3)
+    flat_a = corner_angles.ravel()
+
+    corner_dots = np.sum(fn_unit[flat_f] * vn_avg[flat_v], axis=-1)
+    min_dot = np.ones(num_v, dtype=np.float64)
+    np.minimum.at(min_dot, flat_v, corner_dots)
+
+    crease_vs = np.flatnonzero(min_dot < half_cos_thresh - 1e-7)
+    if crease_vs.size == 0:
+        return verts, vn_avg, faces
+
+    # Sort all corners by vertex id once so each crease vertex's incident corners are contiguous
+    order = np.argsort(flat_v, kind="mergesort")
+    sorted_v = flat_v[order]
+    counts = np.bincount(sorted_v, minlength=num_v)
+    starts = np.empty(num_v, dtype=np.int64)
+    starts[0] = 0
+    if num_v > 1:
+        np.cumsum(counts[:-1], out=starts[1:])
+
+    out_faces_flat = flat_v.astype(np.uint32, copy=True)
+    out_normals = vn_avg.copy()
+    extra_verts: list[np.ndarray] = []
+    extra_normals: list[np.ndarray] = []
+    next_vid = num_v
+
+    for vid in crease_vs.tolist():
+        cnt = int(counts[vid])
+        if cnt <= 1:
+            continue
+        s0 = int(starts[vid])
+        c_idxs = order[s0 : s0 + cnt]
+        f_idxs = flat_f[c_idxs]
+        c_ang = flat_a[c_idxs]
+        f_nrms = fn_unit[f_idxs]  # (cnt, 3)
+
+        # Pairwise cosine matrix for incident faces at this crease vertex
+        sim = f_nrms @ f_nrms.T
+        visited = [False] * cnt
+        groups: list[list[int]] = []
+        for i in range(cnt):
+            if visited[i]:
+                continue
+            comp: list[int] = []
+            stack = [i]
+            visited[i] = True
+            while stack:
+                cur = stack.pop()
+                comp.append(cur)
+                row = sim[cur]
+                for j in range(cnt):
+                    if not visited[j] and row[j] >= cos_thresh - 1e-7:
+                        visited[j] = True
+                        stack.append(j)
+            groups.append(comp)
+
+        v_pos = verts[vid]
+        for g_idx, comp in enumerate(groups):
+            gn = np.sum(f_nrms[comp] * c_ang[comp, None], axis=0)
+            glen = float(np.linalg.norm(gn))
+            gn_unit = gn / glen if glen > 1e-12 else f_nrms[comp[0]]
+            if g_idx == 0:
+                out_normals[vid] = gn_unit
+            else:
+                new_vid = next_vid
+                next_vid += 1
+                extra_verts.append(v_pos)
+                extra_normals.append(gn_unit)
+                for local_i in comp:
+                    out_faces_flat[c_idxs[local_i]] = new_vid
+
+    if extra_verts:
+        split_verts = np.vstack([verts, np.asarray(extra_verts, dtype=np.float64)])
+        split_normals = np.vstack([out_normals, np.asarray(extra_normals, dtype=np.float64)])
+    else:
+        split_verts = verts
+        split_normals = out_normals
+
+    return split_verts, split_normals, out_faces_flat.reshape((num_f, 3))
+
+
 def export_glb(
     manifold: m3d.Manifold,
     path: str | Path,
     *,
     convert_gltf_coords: bool = True,
     color_rgba: Sequence[float] = (0.82, 0.78, 0.73, 1.0),
+    crease_angle_deg: float | None = 35.0,
 ) -> Path:
-    """Write a valid binary glTF 2.0 (.glb) file with smooth vertex normals and PBR material.
+    """Write a valid binary glTF 2.0 (.glb) file with crease-aware smooth normals and PBR material.
 
     When ``convert_gltf_coords=True`` (default), converts native CAD ``(mm, +Z up)`` to
     glTF 2.0 ``(meters, +Y up)`` via ``(x, y, z)_mm -> (x/1000, z/1000, -y/1000)_m``.
     """
-    verts, faces = _validate_and_extract(manifold)
-    normals = _angle_weighted_normals(verts, faces)
+    raw_verts, raw_faces = _validate_and_extract(manifold)
+    verts, normals, faces = _crease_aware_normals(
+        raw_verts, raw_faces, crease_angle_deg=crease_angle_deg
+    )
 
     rgba = [float(c) for c in color_rgba]
     if len(rgba) != 4 or not all(np.isfinite(rgba)):
@@ -262,10 +402,17 @@ def export_stl(manifold: m3d.Manifold, path: str | Path) -> Path:
     return out_path
 
 
-def export_obj(manifold: m3d.Manifold, path: str | Path) -> Path:
+def export_obj(
+    manifold: m3d.Manifold,
+    path: str | Path,
+    *,
+    crease_angle_deg: float | None = 35.0,
+) -> Path:
     """Write a valid ASCII Wavefront OBJ file in native CAD coordinates (mm, +Z up)."""
-    verts, faces = _validate_and_extract(manifold)
-    normals = _angle_weighted_normals(verts, faces)
+    raw_verts, raw_faces = _validate_and_extract(manifold)
+    verts, normals, faces = _crease_aware_normals(
+        raw_verts, raw_faces, crease_angle_deg=crease_angle_deg
+    )
 
     lines: list[str] = ["# koicad-sdf OBJ (mm, +Z up)", "o koicad_sdf_mesh"]
     lines.extend(f"v {x:.6f} {y:.6f} {z:.6f}" for x, y, z in verts)
@@ -287,6 +434,7 @@ def export_mesh(
     *,
     convert_gltf_coords: bool = True,
     color_rgba: Sequence[float] = (0.82, 0.78, 0.73, 1.0),
+    crease_angle_deg: float | None = 35.0,
 ) -> Path:
     """Dispatch mesh export by file extension (.glb, .stl, .obj)."""
     out_path = Path(path)
@@ -297,11 +445,12 @@ def export_mesh(
             out_path,
             convert_gltf_coords=convert_gltf_coords,
             color_rgba=color_rgba,
+            crease_angle_deg=crease_angle_deg,
         )
     if ext == ".stl":
         return export_stl(manifold, out_path)
     if ext == ".obj":
-        return export_obj(manifold, out_path)
+        return export_obj(manifold, out_path, crease_angle_deg=crease_angle_deg)
     raise ValueError(
         f"Unsupported mesh export format {ext!r} for {out_path}; supported extensions: .glb, .stl, .obj"
     )

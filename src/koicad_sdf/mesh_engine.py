@@ -464,6 +464,110 @@ def _evaluate_padded_grid_narrow_band(
     return padded, eval_points, True
 
 
+def _compute_face_normals_and_areas(
+    v: np.ndarray,
+    tris: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    v0 = v[tris[:, 0]]
+    v1 = v[tris[:, 1]]
+    v2 = v[tris[:, 2]]
+    cross = np.cross(v1 - v0, v2 - v0)
+    twice_area = np.linalg.norm(cross, axis=1)
+    unit = cross / np.maximum(twice_area[:, None], 1e-12)
+    return unit, twice_area
+
+
+def _tangential_relax_smooth_vertices(
+    verts_mm: np.ndarray,
+    tris: np.ndarray,
+    spacing: np.ndarray,
+    *,
+    iterations: int = 4,
+    weight: float = 0.50,
+    crease_vertex_deg: float = 28.0,
+    freeze_mask: np.ndarray | None = None,
+) -> np.ndarray:
+    """Equalize Marching Cubes sliver triangles along the local tangent plane.
+
+    Freezes halo vertices and sharp-crease vertices (whose incident face normals
+    deviate from the vertex normal by more than *crease_vertex_deg*) so crisp
+    SDF edges remain sharp while curved surfaces become uniform and fold-free.
+    """
+    n_verts = int(verts_mm.shape[0])
+    if iterations <= 0 or n_verts == 0 or tris.shape[0] == 0:
+        return verts_mm
+
+    v = np.ascontiguousarray(verts_mm, dtype=np.float64)
+    f = np.ascontiguousarray(tris, dtype=np.int64)
+    min_spacing = float(np.min(spacing))
+    max_step = 0.30 * min_spacing
+
+    # Detect sharp crease vertices from initial Marching Cubes normals
+    fn_unit, twice_area = _compute_face_normals_and_areas(v, f)
+    raw_cross = fn_unit * twice_area[:, None]
+    vn = np.zeros_like(v)
+    np.add.at(vn, f[:, 0], raw_cross)
+    np.add.at(vn, f[:, 1], raw_cross)
+    np.add.at(vn, f[:, 2], raw_cross)
+    vn_len = np.linalg.norm(vn, axis=1)
+    vn_unit = vn / np.maximum(vn_len[:, None], 1e-12)
+
+    min_dot = np.ones(n_verts, dtype=np.float64)
+    for col in range(3):
+        vi = f[:, col]
+        dots = np.einsum("ij,ij->i", fn_unit, vn_unit[vi])
+        valid = twice_area > 1e-10
+        np.minimum.at(min_dot, vi[valid], dots[valid])
+
+    crease_cos = math.cos(math.radians(float(crease_vertex_deg)))
+    frozen = (min_dot < crease_cos) | (vn_len <= 1e-10)
+    if freeze_mask is not None:
+        frozen |= np.asarray(freeze_mask, dtype=bool)
+
+    if bool(np.all(frozen)):
+        return verts_mm
+
+    # Precompute directed half-edge adjacency for 1-ring centroid averaging
+    e_src = np.concatenate((f[:, 0], f[:, 1], f[:, 1], f[:, 2], f[:, 2], f[:, 0]))
+    e_dst = np.concatenate((f[:, 1], f[:, 0], f[:, 2], f[:, 1], f[:, 0], f[:, 2]))
+    deg = np.bincount(e_src, minlength=n_verts).astype(np.float64)
+    inv_deg = 1.0 / np.maximum(deg, 1.0)
+    flip_cos = math.cos(math.radians(25.0))
+
+    for _ in range(int(iterations)):
+        fn_old, area_old = _compute_face_normals_and_areas(v, f)
+        cross_old = fn_old * area_old[:, None]
+        vn = np.zeros_like(v)
+        np.add.at(vn, f[:, 0], cross_old)
+        np.add.at(vn, f[:, 1], cross_old)
+        np.add.at(vn, f[:, 2], cross_old)
+        vn_unit = vn / np.maximum(np.linalg.norm(vn, axis=1, keepdims=True), 1e-12)
+
+        avg = np.zeros_like(v)
+        np.add.at(avg, e_src, v[e_dst])
+        avg *= inv_deg[:, None]
+
+        lap = avg - v
+        lap_tan = lap - np.einsum("ij,ij->i", lap, vn_unit)[:, None] * vn_unit
+        delta = float(weight) * lap_tan
+        delta_len = np.linalg.norm(delta, axis=1)
+        over = delta_len > max_step
+        if bool(np.any(over)):
+            delta[over] *= (max_step / delta_len[over])[:, None]
+        delta[frozen] = 0.0
+
+        v_cand = v + delta
+        fn_new, area_new = _compute_face_normals_and_areas(v_cand, f)
+        n_dot = np.einsum("ij,ij->i", fn_old, fn_new)
+        bad_tri = (area_old > 1e-10) & ((area_new < 0.10 * area_old) | (n_dot < flip_cos))
+        if bool(np.any(bad_tri)):
+            bad_verts = np.unique(f[bad_tri].ravel())
+            v_cand[bad_verts] = v[bad_verts]
+        v = v_cand
+
+    return v.astype(np.float32)
+
+
 def _project_vertices_to_zero_level_set(
     sdf: SDF3,
     verts_mm: np.ndarray,
@@ -471,6 +575,7 @@ def _project_vertices_to_zero_level_set(
     steps: int,
     *,
     freeze_mask: np.ndarray | None = None,
+    tris: np.ndarray | None = None,
 ) -> np.ndarray:
     """Damped Newton gradient projection of surface vertices onto f(v) = 0."""
     n_steps = int(steps)
@@ -483,6 +588,8 @@ def _project_vertices_to_zero_level_set(
     inv_2h = 0.5 / float(h)
 
     v = np.ascontiguousarray(verts_mm, dtype=np.float32)
+    f_arr = None if (tris is None or tris.shape[0] == 0) else np.ascontiguousarray(tris, dtype=np.int64)
+    tilt_cos = math.cos(math.radians(22.0))
     f = _eval_sdf_chunked_f32(sdf, v, raise_on_nonfinite=False)
 
     movable = np.isfinite(f)
@@ -546,8 +653,23 @@ def _project_vertices_to_zero_level_set(
             break
 
         accepted_idx = active_idx[accept]
-        v[accepted_idx] = v_cand[accept]
-        f[accepted_idx] = f_cand[accept]
+        v_next = v.copy()
+        f_next = f.copy()
+        v_next[accepted_idx] = v_cand[accept]
+        f_next[accepted_idx] = f_cand[accept]
+
+        if f_arr is not None:
+            fn_old, area_old = _compute_face_normals_and_areas(v.astype(np.float64), f_arr)
+            fn_new, area_new = _compute_face_normals_and_areas(v_next.astype(np.float64), f_arr)
+            n_dot = np.einsum("ij,ij->i", fn_old, fn_new)
+            bad_tri = (area_old > 1e-10) & ((area_new < 0.15 * area_old) | (n_dot < tilt_cos))
+            if bool(np.any(bad_tri)):
+                bad_verts = np.unique(f_arr[bad_tri].ravel())
+                v_next[bad_verts] = v[bad_verts]
+                f_next[bad_verts] = f[bad_verts]
+
+        v = v_next
+        f = f_next
 
     return v
 
@@ -726,13 +848,29 @@ def _sdf_to_manifold_impl(
             t_proj_start = time.perf_counter()
             # Freeze artificial halo-cap vertices generated against the +1e3 outer border
             on_halo = np.any((verts < 1.0) | (verts > dims.astype(np.float64)), axis=1)
-            proj_verts_mm = _project_vertices_to_zero_level_set(
-                sdf,
+            relaxed_verts_mm = _tangential_relax_smooth_vertices(
                 verts_mm,
+                tris,
                 spacing,
-                int(project_steps),
                 freeze_mask=on_halo,
             )
+            try:
+                proj_verts_mm = _project_vertices_to_zero_level_set(
+                    sdf,
+                    relaxed_verts_mm,
+                    spacing,
+                    int(project_steps),
+                    freeze_mask=on_halo,
+                    tris=tris,
+                )
+            except TypeError:
+                proj_verts_mm = _project_vertices_to_zero_level_set(
+                    sdf,
+                    relaxed_verts_mm,
+                    spacing,
+                    int(project_steps),
+                    freeze_mask=on_halo,
+                )
             project_ms = (time.perf_counter() - t_proj_start) * 1000.0
             man = _mesh_to_valid_manifold(proj_verts_mm, tris)
 
@@ -851,7 +989,7 @@ def sdf_to_manifold_with_stats(
     resolution: int = 72,
     max_resolution: int = _MAX_RESOLUTION,
     clip_to_box: bool = False,
-    simplify_tol_mm: float = 0.15,
+    simplify_tol_mm: float = 0.05,
     max_tris: int = 40_000,
     narrow_band: bool = True,
     project_steps: int = 2,
@@ -884,7 +1022,7 @@ def sdf_to_manifold(
     resolution: int = 72,
     max_resolution: int = _MAX_RESOLUTION,
     clip_to_box: bool = False,
-    simplify_tol_mm: float = 0.15,
+    simplify_tol_mm: float = 0.05,
     max_tris: int = 40_000,
     narrow_band: bool = True,
     project_steps: int = 2,

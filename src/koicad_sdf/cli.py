@@ -149,7 +149,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_build.add_argument("--res", type=int, default=96, help="Grid resolution (default: 96, max: 160).")
     p_build.add_argument("--params", default="{}", help="JSON object of script parameters (default: '{}').")
     p_build.add_argument("--clip-to-box", action="store_true", help="Clip output mesh to --box.")
-    p_build.add_argument("--simplify-tol", type=float, default=0.15, help="Mesh simplification tolerance in mm.")
+    p_build.add_argument("--simplify-tol", type=float, default=0.05, help="Mesh simplification tolerance in mm.")
     p_build.add_argument("--max-tris", type=int, default=40_000, help="Maximum triangle count (0 to disable).")
     p_build.add_argument("--timeout", type=float, default=15.0, help="Sandbox wall-clock timeout in seconds.")
     p_build.add_argument("--no-narrow-band", action="store_true", help="Disable narrow-band evaluation.")

@@ -2614,7 +2614,7 @@ class _SafePartLocContext(_ReadOnlyProxy):
 class _SafePartBuilder(_ReadOnlyProxy):
     """Read-only context manager proxy for ``with sdf.Part(k=...) as p:``."""
 
-    __slots__ = ("_default_k", "_current", "_exact_ops", "_loc_stack", "_sdf_ns")
+    __slots__ = ("_default_k", "_current", "_mesh_current", "_exact_ops", "_loc_stack", "_sdf_ns")
 
     def __init__(self, k: float = 0.0, *, sdf_ns: _SafeSdfNamespace | None = None) -> None:
         kf = float(k)
@@ -2622,6 +2622,7 @@ class _SafePartBuilder(_ReadOnlyProxy):
             raise ValueError(f"Part default k must be finite and >= 0, got {k!r}")
         object.__setattr__(self, "_default_k", kf)
         object.__setattr__(self, "_current", None)
+        object.__setattr__(self, "_mesh_current", None)
         object.__setattr__(self, "_exact_ops", [])
         object.__setattr__(self, "_loc_stack", [])
         object.__setattr__(self, "_sdf_ns", sdf_ns)
@@ -2758,6 +2759,9 @@ class _SafePartBuilder(_ReadOnlyProxy):
         placed = self._place_sdf(shape, k=eff_k)
         nxt = placed if cur is None else cur.union(placed, k=eff_k)
         object.__setattr__(self, "_current", nxt)
+        object.__setattr__(self, "_mesh_current", nxt)
+        exact_ops = object.__getattribute__(self, "_exact_ops")
+        exact_ops[:] = [op for op in exact_ops if op[0] != "trim_plane"]
         return self
 
     def sub(self, shape: _SafeSDF3 | _SafeManifold, *, k: float | None = None) -> _SafePartBuilder:
@@ -2776,7 +2780,11 @@ class _SafePartBuilder(_ReadOnlyProxy):
             raise OrganicMeshError("Cannot subtract from an empty Part; call add() first.")
         eff_k = object.__getattribute__(self, "_default_k") if k is None else float(k)
         placed = self._place_sdf(shape, k=eff_k)
-        object.__setattr__(self, "_current", cur.diff(placed, k=eff_k))
+        nxt = cur.diff(placed, k=eff_k)
+        object.__setattr__(self, "_current", nxt)
+        object.__setattr__(self, "_mesh_current", nxt)
+        exact_ops = object.__getattribute__(self, "_exact_ops")
+        exact_ops[:] = [op for op in exact_ops if op[0] != "trim_plane"]
         return self
 
     cut = sub
@@ -2797,7 +2805,11 @@ class _SafePartBuilder(_ReadOnlyProxy):
             raise OrganicMeshError("Cannot intersect an empty Part; call add() first.")
         eff_k = object.__getattribute__(self, "_default_k") if k is None else float(k)
         placed = self._place_sdf(shape, k=eff_k)
-        object.__setattr__(self, "_current", cur.intersect(placed, k=eff_k))
+        nxt = cur.intersect(placed, k=eff_k)
+        object.__setattr__(self, "_current", nxt)
+        object.__setattr__(self, "_mesh_current", nxt)
+        exact_ops = object.__getattribute__(self, "_exact_ops")
+        exact_ops[:] = [op for op in exact_ops if op[0] != "trim_plane"]
         return self
 
     keep = intersect
@@ -2816,6 +2828,7 @@ class _SafePartBuilder(_ReadOnlyProxy):
         cur = object.__getattribute__(self, "_current")
         if cur is None:
             raise OrganicMeshError("Cannot clip an empty Part; call add() first.")
+        kf = float(k)
         clipped = cur.clip(
             x_min=x_min,
             x_max=x_max,
@@ -2823,9 +2836,39 @@ class _SafePartBuilder(_ReadOnlyProxy):
             y_max=y_max,
             z_min=z_min,
             z_max=z_max,
-            k=float(k),
+            k=kf,
         )
         object.__setattr__(self, "_current", clipped)
+        if kf <= 1e-12:
+            pad = 6.0
+            mesh_base = object.__getattribute__(self, "_mesh_current")
+            if mesh_base is None:
+                mesh_base = cur
+            loose = mesh_base.clip(
+                x_min=None if x_min is None else float(x_min) - pad,
+                x_max=None if x_max is None else float(x_max) + pad,
+                y_min=None if y_min is None else float(y_min) - pad,
+                y_max=None if y_max is None else float(y_max) + pad,
+                z_min=None if z_min is None else float(z_min) - pad,
+                z_max=None if z_max is None else float(z_max) + pad,
+                k=0.0,
+            )
+            object.__setattr__(self, "_mesh_current", loose)
+            exact_ops = object.__getattribute__(self, "_exact_ops")
+            if x_min is not None:
+                exact_ops.append(("trim_plane", ((1.0, 0.0, 0.0), float(x_min))))
+            if x_max is not None:
+                exact_ops.append(("trim_plane", ((-1.0, 0.0, 0.0), -float(x_max))))
+            if y_min is not None:
+                exact_ops.append(("trim_plane", ((0.0, 1.0, 0.0), float(y_min))))
+            if y_max is not None:
+                exact_ops.append(("trim_plane", ((0.0, -1.0, 0.0), -float(y_max))))
+            if z_min is not None:
+                exact_ops.append(("trim_plane", ((0.0, 0.0, 1.0), float(z_min))))
+            if z_max is not None:
+                exact_ops.append(("trim_plane", ((0.0, 0.0, -1.0), -float(z_max))))
+        else:
+            object.__setattr__(self, "_mesh_current", clipped)
         return self
 
     def flat_bottom(self, z: float = 0.0, *, k: float = 0.0) -> _SafePartBuilder:
@@ -2873,7 +2916,9 @@ class _SafePartBuilder(_ReadOnlyProxy):
         sdf_ns = object.__getattribute__(self, "_sdf_ns")
         if sdf_ns is None:
             raise OrganicMeshError("Part.to_manifold requires an active sandbox namespace")
-        cur = object.__getattribute__(self, "_current")
+        cur = object.__getattribute__(self, "_mesh_current")
+        if cur is None:
+            cur = object.__getattribute__(self, "_current")
         exact_ops = object.__getattribute__(self, "_exact_ops")
         man_proxy: _SafeManifold | None = None
         if cur is not None:
@@ -2900,6 +2945,11 @@ class _SafePartBuilder(_ReadOnlyProxy):
                 if raw_man is None:
                     raise OrganicMeshError("Cannot apply exact intersection to an empty Part")
                 raw_man = raw_man ^ operand
+            elif op == "trim_plane":
+                if raw_man is None:
+                    raise OrganicMeshError("Cannot apply trim_plane to an empty Part")
+                normal, offset = operand
+                raw_man = raw_man.trim_by_plane(normal, offset)
         if raw_man is None:
             raise OrganicMeshError("Part is empty; add at least one SDF3 or Manifold before meshing")
         return _SafeManifold(raw_man)
@@ -3769,7 +3819,7 @@ def execute_sdf_script_with_stats(
     *,
     resolution: int = 72,
     clip_to_box: bool = False,
-    simplify_tol_mm: float = 0.15,
+    simplify_tol_mm: float = 0.05,
     max_tris: int = 40_000,
     timeout_s: float = _DEFAULT_TIMEOUT_S,
     narrow_band: bool = True,
@@ -3919,7 +3969,9 @@ def execute_sdf_script_with_stats(
     eff_clip = False if (bmin is None and bmax is None) else clip_to_box
 
     if isinstance(result, _SafePartBuilder):
-        cur_sdf_proxy = object.__getattribute__(result, "_current")
+        cur_sdf_proxy = object.__getattribute__(result, "_mesh_current")
+        if cur_sdf_proxy is None:
+            cur_sdf_proxy = object.__getattribute__(result, "_current")
         exact_ops = list(object.__getattribute__(result, "_exact_ops"))
         if cur_sdf_proxy is None and not exact_ops:
             raise OrganicMeshError("Returned Part is empty; add at least one SDF3 or Manifold.")
@@ -3956,6 +4008,11 @@ def execute_sdf_script_with_stats(
                 if man is None:
                     raise OrganicMeshError("Cannot apply exact intersection to an empty Part")
                 man = man ^ operand
+            elif op == "trim_plane":
+                if man is None:
+                    raise OrganicMeshError("Cannot apply trim_plane to an empty Part")
+                normal, offset = operand
+                man = man.trim_by_plane(normal, offset)
         assert man is not None
         final_man = _finalize_manifold(
             man,
@@ -4032,7 +4089,7 @@ def execute_sdf_script(
     *,
     resolution: int = 72,
     clip_to_box: bool = False,
-    simplify_tol_mm: float = 0.15,
+    simplify_tol_mm: float = 0.05,
     max_tris: int = 40_000,
     timeout_s: float = _DEFAULT_TIMEOUT_S,
     narrow_band: bool = True,
@@ -4073,7 +4130,7 @@ def evaluate_sdf_preset(
     *,
     resolution: int = 72,
     clip_to_box: bool | None = None,
-    simplify_tol_mm: float = 0.15,
+    simplify_tol_mm: float = 0.05,
     max_tris: int = 40_000,
 ) -> m3d.Manifold:
     """Evaluate a declarative SDF preset ('gyroid', 'schwarz_p', 'diamond_tpms', 'spline_tube')."""

@@ -2110,7 +2110,8 @@ class Part:
             raise ValueError(f"Part default smooth radius k must be finite and >= 0, got {k!r}")
         self._default_k = kf
         self._current: SDF3 | None = None
-        self._exact_ops: list[tuple[str, m3d.Manifold]] = []
+        self._mesh_current: SDF3 | None = None
+        self._exact_ops: list[tuple[str, Any]] = []
         self._loc_stack: list[tuple[Transform, ...]] = []
 
     def __enter__(self) -> Part:
@@ -2192,6 +2193,8 @@ class Part:
             raise TypeError(f"Part.add expects SDF3 or Manifold, got {type(shape).__name__}")
         placed = self._place(shape, k=eff_k)
         self._current = placed if self._current is None else self._current.union(placed, k=eff_k)
+        self._mesh_current = self._current
+        self._exact_ops = [op for op in self._exact_ops if op[0] != "trim_plane"]
         return self
 
     def sub(self, shape: SDF3 | m3d.Manifold, *, k: float | None = None) -> Part:
@@ -2205,6 +2208,8 @@ class Part:
             raise ValueError("Cannot subtract from an empty Part; call add() first.")
         placed = self._place(shape, k=eff_k)
         self._current = self._current.diff(placed, k=eff_k)
+        self._mesh_current = self._current
+        self._exact_ops = [op for op in self._exact_ops if op[0] != "trim_plane"]
         return self
 
     cut = sub
@@ -2220,6 +2225,8 @@ class Part:
             raise ValueError("Cannot intersect an empty Part; call add() first.")
         placed = self._place(shape, k=eff_k)
         self._current = self._current.intersect(placed, k=eff_k)
+        self._mesh_current = self._current
+        self._exact_ops = [op for op in self._exact_ops if op[0] != "trim_plane"]
         return self
 
     keep = intersect
@@ -2237,6 +2244,7 @@ class Part:
     ) -> Part:
         if self._current is None:
             raise ValueError("Cannot clip an empty Part; call add() first.")
+        kf = float(k)
         self._current = self._current.clip(
             x_min=x_min,
             x_max=x_max,
@@ -2244,8 +2252,36 @@ class Part:
             y_max=y_max,
             z_min=z_min,
             z_max=z_max,
-            k=float(k),
+            k=kf,
         )
+        if kf <= 1e-12:
+            # Keep a 6mm loose clip on the SDF mesh base so Marching Cubes avoids
+            # staircase creases right on the cut plane, then slice analytically via trim_by_plane.
+            pad = 6.0
+            base_for_mesh = self._mesh_current if self._mesh_current is not None else self._current
+            self._mesh_current = base_for_mesh.clip(
+                x_min=None if x_min is None else float(x_min) - pad,
+                x_max=None if x_max is None else float(x_max) + pad,
+                y_min=None if y_min is None else float(y_min) - pad,
+                y_max=None if y_max is None else float(y_max) + pad,
+                z_min=None if z_min is None else float(z_min) - pad,
+                z_max=None if z_max is None else float(z_max) + pad,
+                k=0.0,
+            )
+            if x_min is not None:
+                self._exact_ops.append(("trim_plane", ((1.0, 0.0, 0.0), float(x_min))))
+            if x_max is not None:
+                self._exact_ops.append(("trim_plane", ((-1.0, 0.0, 0.0), -float(x_max))))
+            if y_min is not None:
+                self._exact_ops.append(("trim_plane", ((0.0, 1.0, 0.0), float(y_min))))
+            if y_max is not None:
+                self._exact_ops.append(("trim_plane", ((0.0, -1.0, 0.0), -float(y_max))))
+            if z_min is not None:
+                self._exact_ops.append(("trim_plane", ((0.0, 0.0, 1.0), float(z_min))))
+            if z_max is not None:
+                self._exact_ops.append(("trim_plane", ((0.0, 0.0, -1.0), -float(z_max))))
+        else:
+            self._mesh_current = self._current
         return self
 
     def flat_bottom(self, z: float = 0.0, *, k: float = 0.0) -> Part:
@@ -2285,7 +2321,7 @@ class Part:
         *,
         resolution: int = 72,
         clip_to_box: bool = False,
-        simplify_tol_mm: float = 0.15,
+        simplify_tol_mm: float = 0.05,
         max_tris: int = 40_000,
         narrow_band: bool = True,
         project_steps: int = 2,
@@ -2295,9 +2331,10 @@ class Part:
         from .mesh_engine import sdf_to_manifold
 
         man: m3d.Manifold | None = None
-        if self._current is not None:
+        mesh_sdf = self._mesh_current if self._mesh_current is not None else self._current
+        if mesh_sdf is not None:
             man = sdf_to_manifold(
-                self._current,
+                mesh_sdf,
                 bounds_min,
                 bounds_max,
                 resolution=resolution,
@@ -2319,6 +2356,11 @@ class Part:
                 if man is None:
                     raise ValueError("Cannot apply exact intersection to an empty Part")
                 man = man ^ operand
+            elif op == "trim_plane":
+                if man is None:
+                    raise ValueError("Cannot apply trim_plane to an empty Part")
+                normal, offset = operand
+                man = man.trim_by_plane(normal, offset)
         if man is None:
             raise ValueError("Part is empty; add at least one SDF3 or Manifold before meshing")
         return man
