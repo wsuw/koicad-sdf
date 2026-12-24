@@ -32,7 +32,7 @@ from .exporters import export_mesh
 from .mesh_engine import OrganicMeshError
 from .sandbox import (
     SdfSandboxViolationError,
-    execute_sdf_script_with_stats,
+    _execute_sdf_script_with_sdf,
     validate_sdf_script_ast,
 )
 
@@ -99,7 +99,7 @@ def tool_build(
             raise ValueError("params_json must decode to a JSON object")
         box_dict = _parse_box_flag(box) if box else None
 
-        man, stats = execute_sdf_script_with_stats(
+        man, stats, organic_sdf = _execute_sdf_script_with_sdf(
             script,
             params=params,
             box=box_dict,
@@ -112,7 +112,7 @@ def tool_build(
             project_steps=int(project_steps),
             keep_largest_component=bool(keep_largest_component),
         )
-        exported = export_mesh(man, out_path)
+        exported = export_mesh(man, out_path, sdf=organic_sdf)
     except (SdfSandboxViolationError, OrganicMeshError, ValueError, OSError) as exc:
         return {
             "ok": False,

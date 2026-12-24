@@ -84,7 +84,7 @@ _MAX_TIGHT_BOUNDS_CALLS = 16
 _MAX_UNION_SHAPES = 256
 _MAX_SDF_NODES = 1_024
 _MAX_TO_MANIFOLD_CALLS = 16
-_MAX_RESOLUTION = 160
+_MAX_RESOLUTION = 256
 _MIN_RESOLUTION = 12
 _MAX_INT_BITS = 4_096
 _MAX_POW_EXPONENT = 10_000
@@ -2844,15 +2844,16 @@ class _SafePartBuilder(_ReadOnlyProxy):
             mesh_base = object.__getattribute__(self, "_mesh_current")
             if mesh_base is None:
                 mesh_base = cur
-            loose = mesh_base.clip(
-                x_min=None if x_min is None else float(x_min) - pad,
-                x_max=None if x_max is None else float(x_max) + pad,
-                y_min=None if y_min is None else float(y_min) - pad,
-                y_max=None if y_max is None else float(y_max) + pad,
-                z_min=None if z_min is None else float(z_min) - pad,
-                z_max=None if z_max is None else float(z_max) + pad,
-                k=0.0,
+            sdf_ns = object.__getattribute__(self, "_sdf_ns")
+            loose_slab = sdf_ns.slab(
+                x0=None if x_min is None else float(x_min) - pad,
+                x1=None if x_max is None else float(x_max) + pad,
+                y0=None if y_min is None else float(y_min) - pad,
+                y1=None if y_max is None else float(y_max) + pad,
+                z0=None if z_min is None else float(z_min) - pad,
+                z1=None if z_max is None else float(z_max) + pad,
             )
+            loose = mesh_base.intersect(loose_slab, k=0.0)
             object.__setattr__(self, "_mesh_current", loose)
             exact_ops = object.__getattribute__(self, "_exact_ops")
             if x_min is not None:
@@ -3812,7 +3813,7 @@ def _is_missing_box_error(exc: Exception, script: str) -> bool:
     return bool(_BOX_IDENT_RE.search(lines[deepest_lineno - 1]))
 
 
-def execute_sdf_script_with_stats(
+def _execute_sdf_script_with_sdf(
     script: str,
     params: Mapping[str, Any] | None = None,
     box: Mapping[str, Any] | None = None,
@@ -3825,8 +3826,8 @@ def execute_sdf_script_with_stats(
     narrow_band: bool = True,
     project_steps: int = 2,
     keep_largest_component: bool = False,
-) -> tuple[m3d.Manifold, dict[str, Any]]:
-    """Validate and execute a sandboxed SDF/Manifold script, returning ``(manifold, stats)``."""
+) -> tuple[m3d.Manifold, dict[str, Any], SDF3 | None]:
+    """Validate and execute a sandboxed script, returning ``(manifold, stats, organic_sdf)``."""
     tree = validate_sdf_script_ast(script)
     rewritten = _SandboxOpRewriter().visit(tree)
     ast.fix_missing_locations(rewritten)
@@ -3977,8 +3978,10 @@ def execute_sdf_script_with_stats(
             raise OrganicMeshError("Returned Part is empty; add at least one SDF3 or Manifold.")
         man: m3d.Manifold | None = None
         stats: dict[str, Any] = {}
+        organic_sdf: SDF3 | None = None
         if cur_sdf_proxy is not None:
             raw_sdf = _unwrap_sdf3(cur_sdf_proxy)
+            organic_sdf = raw_sdf
             try:
                 man, stats = sdf_to_manifold_with_stats(
                     raw_sdf,
@@ -4029,12 +4032,12 @@ def execute_sdf_script_with_stats(
         stats.setdefault("warnings", [])
         stats["num_components"] = int(len(parts))
         stats.setdefault("raw_num_components", int(len(parts)))
-        return final_man, stats
+        return final_man, stats, organic_sdf
 
     if isinstance(result, (_SafeSDF3, SDF3)):
         raw_sdf = _unwrap_sdf3(result)
         try:
-            return sdf_to_manifold_with_stats(
+            man, stats = sdf_to_manifold_with_stats(
                 raw_sdf,
                 bmin,
                 bmax,
@@ -4047,6 +4050,7 @@ def execute_sdf_script_with_stats(
                 project_steps=project_steps,
                 keep_largest_component=bool(keep_largest_component),
             )
+            return man, stats, raw_sdf
         except RecursionError as exc:
             raise SdfSandboxViolationError(
                 "SDF expression tree exceeded maximum recursion depth"
@@ -4071,15 +4075,50 @@ def execute_sdf_script_with_stats(
             warnings.append(f"Removed {raw_num - 1} disconnected fragment(s).")
         elif raw_num > 1:
             warnings.append(f"Mesh has {raw_num} disconnected components.")
-        return final_man, {
-            "num_components": int(len(parts)),
-            "raw_num_components": raw_num,
-            "warnings": warnings,
-        }
+        return (
+            final_man,
+            {
+                "num_components": int(len(parts)),
+                "raw_num_components": raw_num,
+                "warnings": warnings,
+            },
+            None,
+        )
 
     raise OrganicMeshError(
         f"build() must return an SDF3, Part, or Manifold, got {type(result).__name__}"
     )
+
+
+def execute_sdf_script_with_stats(
+    script: str,
+    params: Mapping[str, Any] | None = None,
+    box: Mapping[str, Any] | None = None,
+    *,
+    resolution: int = 72,
+    clip_to_box: bool = False,
+    simplify_tol_mm: float = 0.05,
+    max_tris: int = 40_000,
+    timeout_s: float = _DEFAULT_TIMEOUT_S,
+    narrow_band: bool = True,
+    project_steps: int = 2,
+    keep_largest_component: bool = False,
+) -> tuple[m3d.Manifold, dict[str, Any]]:
+    """Validate and execute a sandboxed SDF/Manifold script, returning ``(manifold, stats)``."""
+    man, stats, _sdf = _execute_sdf_script_with_sdf(
+        script,
+        params=params,
+        box=box,
+        resolution=resolution,
+        clip_to_box=clip_to_box,
+        simplify_tol_mm=simplify_tol_mm,
+        max_tris=max_tris,
+        timeout_s=timeout_s,
+        narrow_band=narrow_band,
+        project_steps=project_steps,
+        keep_largest_component=keep_largest_component,
+    )
+    return man, stats
 
 
 def execute_sdf_script(

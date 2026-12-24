@@ -12,6 +12,7 @@ import manifold3d as m3d
 import numpy as np
 
 from .mesh_engine import OrganicMeshError, manifold_to_arrays
+from .primitives import SDF3, eval_memo_context
 
 __all__ = [
     "export_glb",
@@ -79,26 +80,106 @@ def _pad4(data: bytes, pad_byte: bytes) -> bytes:
     return data + pad_byte * (4 - rem)
 
 
-def _crease_aware_normals(
+def _eval_sdf_chunked_f64(sdf: SDF3, pts: np.ndarray) -> np.ndarray:
+    n = int(pts.shape[0])
+    out = np.empty(n, dtype=np.float64)
+    chunk_size = 65_536
+    for s0 in range(0, n, chunk_size):
+        s1 = min(n, s0 + chunk_size)
+        with eval_memo_context():
+            vals = np.asarray(sdf(pts[s0:s1]), dtype=np.float64)
+        out[s0:s1] = vals.reshape((s1 - s0,))
+    return out
+
+
+def _apply_analytic_sdf_normals(
+    verts: np.ndarray,
+    normals: np.ndarray,
+    smooth_mask: np.ndarray,
+    sdf: SDF3,
+) -> np.ndarray:
+    """Refine smooth, non-crease zero-level-set vertex normals with exact SDF gradients.
+
+    Applies four strict safety gates so flat bottoms, exact boolean bores, and sharp
+    creases are never corrupted:
+    1. Smooth-only vertices (unsplit, incident face spread <= 25 deg).
+    2. Proximity to SDF zero-level set (|f(v)| <= 0.12 mm).
+    3. Well-conditioned central-difference gradient (0.2 < ||grad|| < 5.0).
+    4. Agreement with discrete mesh normal (angle <= 20 deg).
+    """
+    cand_idx = np.flatnonzero(smooth_mask)
+    if cand_idx.size == 0:
+        return normals
+
+    # Prefer unclipped organic SDF if _exact_trim is present so trim_by_plane caps
+    # stay strictly outside Gate 2 (|f(v)| >> 0.12 mm).
+    exact_trim = getattr(sdf, "_exact_trim", None)
+    eval_sdf = exact_trim[0] if exact_trim is not None else sdf
+
+    v_cand = np.ascontiguousarray(verts[cand_idx], dtype=np.float64)
+    try:
+        f0 = _eval_sdf_chunked_f64(eval_sdf, v_cand)
+    except Exception:
+        return normals
+
+    near_zero = np.isfinite(f0) & (np.abs(f0) <= 0.12)
+    if not bool(np.any(near_zero)):
+        return normals
+
+    sel_idx = cand_idx[near_zero]
+    v_sel = v_cand[near_zero]
+    h = 0.05
+    inv_2h = 0.5 / h
+
+    try:
+        pxp = v_sel.copy(); pxp[:, 0] += h
+        pxm = v_sel.copy(); pxm[:, 0] -= h
+        pyp = v_sel.copy(); pyp[:, 1] += h
+        pym = v_sel.copy(); pym[:, 1] -= h
+        pzp = v_sel.copy(); pzp[:, 2] += h
+        pzm = v_sel.copy(); pzm[:, 2] -= h
+
+        gx = (_eval_sdf_chunked_f64(eval_sdf, pxp) - _eval_sdf_chunked_f64(eval_sdf, pxm)) * inv_2h
+        gy = (_eval_sdf_chunked_f64(eval_sdf, pyp) - _eval_sdf_chunked_f64(eval_sdf, pym)) * inv_2h
+        gz = (_eval_sdf_chunked_f64(eval_sdf, pzp) - _eval_sdf_chunked_f64(eval_sdf, pzm)) * inv_2h
+    except Exception:
+        return normals
+
+    g = np.column_stack((gx, gy, gz))
+    g_norm = np.linalg.norm(g, axis=1)
+    g_ok = np.isfinite(g_norm) & (g_norm > 0.2) & (g_norm < 5.0)
+    if not bool(np.any(g_ok)):
+        return normals
+
+    g_unit = g / np.maximum(g_norm[:, None], 1e-12)
+    mesh_n = normals[sel_idx]
+    dots = np.einsum("ij,ij->i", g_unit, mesh_n)
+    agree_cos = math.cos(math.radians(20.0))
+    accept = g_ok & np.isfinite(dots) & (dots >= agree_cos)
+    if not bool(np.any(accept)):
+        return normals
+
+    out = normals.copy()
+    out[sel_idx[accept]] = g_unit[accept]
+    return out
+
+
+def _crease_aware_normals_with_mask(
     verts: np.ndarray,
     faces: np.ndarray,
     crease_angle_deg: float | None = 35.0,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Compute angle-weighted vertex normals, splitting vertices across sharp creases.
-
-    Faces whose normals differ by <= *crease_angle_deg* share smooth averaged normals
-    (silky organic surfaces), while sharp edges > *crease_angle_deg* (flat bottoms,
-    machined bores, cube corners) split into crisp hard-edge normals with zero
-    dark radial shading bands.
-    """
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Compute crease-aware normals and return ``(verts, normals, faces, smooth_mask)``."""
     if crease_angle_deg is None or float(crease_angle_deg) >= 180.0:
-        return verts, _angle_weighted_normals(verts, faces), faces
+        nrms = _angle_weighted_normals(verts, faces)
+        return verts, nrms, faces, np.ones(verts.shape[0], dtype=bool)
 
     angle_deg = max(0.0, float(crease_angle_deg))
     cos_thresh = math.cos(math.radians(angle_deg))
     # Triangle-inequality fast path: if every incident face is within angle_deg/2
     # of the vertex average normal, every pair of faces is within angle_deg -> smooth.
     half_cos_thresh = math.cos(0.5 * math.radians(angle_deg))
+    smooth_cos_thresh = math.cos(math.radians(min(25.0, 0.5 * angle_deg)))
 
     v0 = verts[faces[:, 0]]
     v1 = verts[faces[:, 1]]
@@ -141,9 +222,10 @@ def _crease_aware_normals(
     min_dot = np.ones(num_v, dtype=np.float64)
     np.minimum.at(min_dot, flat_v, corner_dots)
 
+    smooth_orig = (min_dot >= smooth_cos_thresh) & (~zero_mask)
     crease_vs = np.flatnonzero(min_dot < half_cos_thresh - 1e-7)
     if crease_vs.size == 0:
-        return verts, vn_avg, faces
+        return verts, vn_avg, faces, smooth_orig
 
     # Sort all corners by vertex id once so each crease vertex's incident corners are contiguous
     order = np.argsort(flat_v, kind="mergesort")
@@ -190,6 +272,9 @@ def _crease_aware_normals(
                         stack.append(j)
             groups.append(comp)
 
+        if len(groups) > 1:
+            smooth_orig[vid] = False
+
         v_pos = verts[vid]
         for g_idx, comp in enumerate(groups):
             gn = np.sum(f_nrms[comp] * c_ang[comp, None], axis=0)
@@ -208,11 +293,27 @@ def _crease_aware_normals(
     if extra_verts:
         split_verts = np.vstack([verts, np.asarray(extra_verts, dtype=np.float64)])
         split_normals = np.vstack([out_normals, np.asarray(extra_normals, dtype=np.float64)])
+        smooth_mask = np.concatenate(
+            [smooth_orig, np.zeros(len(extra_verts), dtype=bool)]
+        )
     else:
         split_verts = verts
         split_normals = out_normals
+        smooth_mask = smooth_orig
 
-    return split_verts, split_normals, out_faces_flat.reshape((num_f, 3))
+    return split_verts, split_normals, out_faces_flat.reshape((num_f, 3)), smooth_mask
+
+
+def _crease_aware_normals(
+    verts: np.ndarray,
+    faces: np.ndarray,
+    crease_angle_deg: float | None = 35.0,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Compute angle-weighted vertex normals, splitting vertices across sharp creases."""
+    split_verts, split_normals, out_faces, _ = _crease_aware_normals_with_mask(
+        verts, faces, crease_angle_deg=crease_angle_deg
+    )
+    return split_verts, split_normals, out_faces
 
 
 def export_glb(
@@ -222,16 +323,22 @@ def export_glb(
     convert_gltf_coords: bool = True,
     color_rgba: Sequence[float] = (0.82, 0.78, 0.73, 1.0),
     crease_angle_deg: float | None = 35.0,
+    sdf: SDF3 | None = None,
+    analytic_normals: bool = True,
 ) -> Path:
     """Write a valid binary glTF 2.0 (.glb) file with crease-aware smooth normals and PBR material.
 
     When ``convert_gltf_coords=True`` (default), converts native CAD ``(mm, +Z up)`` to
     glTF 2.0 ``(meters, +Y up)`` via ``(x, y, z)_mm -> (x/1000, z/1000, -y/1000)_m``.
+    When *sdf* is provided and ``analytic_normals=True``, smooth non-crease vertices on
+    the SDF zero-level set receive exact central-difference SDF gradient normals.
     """
     raw_verts, raw_faces = _validate_and_extract(manifold)
-    verts, normals, faces = _crease_aware_normals(
+    verts, normals, faces, smooth_mask = _crease_aware_normals_with_mask(
         raw_verts, raw_faces, crease_angle_deg=crease_angle_deg
     )
+    if sdf is not None and analytic_normals:
+        normals = _apply_analytic_sdf_normals(verts, normals, smooth_mask, sdf)
 
     rgba = [float(c) for c in color_rgba]
     if len(rgba) != 4 or not all(np.isfinite(rgba)):
@@ -407,12 +514,16 @@ def export_obj(
     path: str | Path,
     *,
     crease_angle_deg: float | None = 35.0,
+    sdf: SDF3 | None = None,
+    analytic_normals: bool = True,
 ) -> Path:
     """Write a valid ASCII Wavefront OBJ file in native CAD coordinates (mm, +Z up)."""
     raw_verts, raw_faces = _validate_and_extract(manifold)
-    verts, normals, faces = _crease_aware_normals(
+    verts, normals, faces, smooth_mask = _crease_aware_normals_with_mask(
         raw_verts, raw_faces, crease_angle_deg=crease_angle_deg
     )
+    if sdf is not None and analytic_normals:
+        normals = _apply_analytic_sdf_normals(verts, normals, smooth_mask, sdf)
 
     lines: list[str] = ["# koicad-sdf OBJ (mm, +Z up)", "o koicad_sdf_mesh"]
     lines.extend(f"v {x:.6f} {y:.6f} {z:.6f}" for x, y, z in verts)
@@ -435,6 +546,8 @@ def export_mesh(
     convert_gltf_coords: bool = True,
     color_rgba: Sequence[float] = (0.82, 0.78, 0.73, 1.0),
     crease_angle_deg: float | None = 35.0,
+    sdf: SDF3 | None = None,
+    analytic_normals: bool = True,
 ) -> Path:
     """Dispatch mesh export by file extension (.glb, .stl, .obj)."""
     out_path = Path(path)
@@ -446,11 +559,19 @@ def export_mesh(
             convert_gltf_coords=convert_gltf_coords,
             color_rgba=color_rgba,
             crease_angle_deg=crease_angle_deg,
+            sdf=sdf,
+            analytic_normals=analytic_normals,
         )
     if ext == ".stl":
         return export_stl(manifold, out_path)
     if ext == ".obj":
-        return export_obj(manifold, out_path, crease_angle_deg=crease_angle_deg)
+        return export_obj(
+            manifold,
+            out_path,
+            crease_angle_deg=crease_angle_deg,
+            sdf=sdf,
+            analytic_normals=analytic_normals,
+        )
     raise ValueError(
         f"Unsupported mesh export format {ext!r} for {out_path}; supported extensions: .glb, .stl, .obj"
     )

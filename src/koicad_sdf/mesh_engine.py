@@ -11,8 +11,9 @@ import numpy as np
 
 from .primitives import SDF3, eval_memo_context
 
-_MAX_RESOLUTION = 160
+_MAX_RESOLUTION = 256
 _MAX_VOXELS = 2_400_000
+_MAX_VOXELS_NARROW_BAND = 8_000_000
 _EVAL_CHUNK_SIZE = 250_000
 _MIN_AXIS_SAMPLES = 12
 _NARROW_BAND_MIN_VOXELS = 24**3
@@ -112,6 +113,8 @@ def _compute_grid_shape(
     ext: np.ndarray,
     resolution: int,
     max_resolution: int,
+    *,
+    max_voxels: int = _MAX_VOXELS,
 ) -> tuple[np.ndarray, np.ndarray, float]:
     res = max(_MIN_AXIS_SAMPLES, min(int(resolution), int(max_resolution)))
     max_ext = float(np.max(ext))
@@ -128,8 +131,9 @@ def _compute_grid_shape(
         boosted = np.minimum(res, boosted | 1)
         dims = np.where(slender_mask, boosted, dims)
 
-    while int(dims[0] * dims[1] * dims[2]) > _MAX_VOXELS:
-        ratio = float(dims[0] * dims[1] * dims[2]) / float(_MAX_VOXELS)
+    voxel_cap = max(1, int(max_voxels))
+    while int(dims[0] * dims[1] * dims[2]) > voxel_cap:
+        ratio = float(dims[0] * dims[1] * dims[2]) / float(voxel_cap)
         scale = (ratio ** (1.0 / 3.0)) * 1.02
         dims = np.maximum(_MIN_AXIS_SAMPLES, np.floor(dims / scale).astype(np.int64))
 
@@ -804,17 +808,28 @@ def _sdf_to_manifold_impl(
             f"project_steps must be >= 0, got {project_steps!r}"
         )
 
-    bmin, bmax, ext = _resolve_eval_bounds(sdf, bounds_min, bounds_max, auto_pad_mm)
-    dims, spacing, step = _compute_grid_shape(ext, resolution, max_resolution)
+    exact_trim = getattr(sdf, "_exact_trim", None)
+    mesh_sdf = sdf
+    trim_planes: tuple[tuple[tuple[float, float, float], float], ...] = ()
+    eff_auto_pad = float(auto_pad_mm)
+    if exact_trim is not None:
+        mesh_sdf, trim_planes = exact_trim
+        eff_auto_pad = max(eff_auto_pad, 3.0)
+
+    bmin, bmax, ext = _resolve_eval_bounds(sdf, bounds_min, bounds_max, eff_auto_pad)
+    eff_max_voxels = _MAX_VOXELS_NARROW_BAND if narrow_band else _MAX_VOXELS
+    dims, spacing, step = _compute_grid_shape(
+        ext, resolution, max_resolution, max_voxels=eff_max_voxels
+    )
     total_voxels = int(dims[0] * dims[1] * dims[2])
 
     t_eval_start = time.perf_counter()
     if narrow_band:
         padded, eval_points, narrow_band_used = _evaluate_padded_grid_narrow_band(
-            sdf, bmin, bmax, dims, spacing
+            mesh_sdf, bmin, bmax, dims, spacing
         )
     else:
-        padded, eval_points = _evaluate_padded_grid_dense(sdf, bmin, bmax, dims)
+        padded, eval_points = _evaluate_padded_grid_dense(mesh_sdf, bmin, bmax, dims)
         narrow_band_used = False
     eval_ms = (time.perf_counter() - t_eval_start) * 1000.0
 
@@ -856,7 +871,7 @@ def _sdf_to_manifold_impl(
             )
             try:
                 proj_verts_mm = _project_vertices_to_zero_level_set(
-                    sdf,
+                    mesh_sdf,
                     relaxed_verts_mm,
                     spacing,
                     int(project_steps),
@@ -865,7 +880,7 @@ def _sdf_to_manifold_impl(
                 )
             except TypeError:
                 proj_verts_mm = _project_vertices_to_zero_level_set(
-                    sdf,
+                    mesh_sdf,
                     relaxed_verts_mm,
                     spacing,
                     int(project_steps),
@@ -898,6 +913,10 @@ def _sdf_to_manifold_impl(
                 man = simplified
             else:
                 break
+
+    if trim_planes:
+        for normal, offset in trim_planes:
+            man = man.trim_by_plane(normal, offset)
 
     if clip_to_box:
         clip_cube = m3d.Manifold.cube(

@@ -320,7 +320,7 @@ def _exceeds_polar_sector(
 class SDF3:
     """Vectorized 3D Signed Distance Field in millimeters (+Z up, negative inside)."""
 
-    __slots__ = ("_fn", "_bounds", "_axis_clip")
+    __slots__ = ("_fn", "_bounds", "_axis_clip", "_exact_trim")
 
     def __init__(
         self,
@@ -328,6 +328,7 @@ class SDF3:
         bounds: Bounds3 | None = None,
         *,
         _axis_clip: tuple[Any, ...] | None = None,
+        _exact_trim: tuple[Any, ...] | None = None,
     ) -> None:
         node_id = next(_NEXT_NODE_ID)
 
@@ -346,6 +347,7 @@ class SDF3:
         self._fn = _memoized
         self._bounds = bounds
         self._axis_clip = _axis_clip
+        self._exact_trim = _exact_trim
 
     def __call__(self, pts: np.ndarray) -> np.ndarray:
         arr = np.asarray(pts)
@@ -507,8 +509,41 @@ class SDF3:
         k: float = 0.0,
     ) -> SDF3:
         """Clip this shape to an axis-aligned half-space or slab without plane-normal sign guesswork."""
+        kf = float(k)
         cutter = slab(x0=x_min, x1=x_max, y0=y_min, y1=y_max, z0=z_min, z1=z_max)
-        return self.intersect(cutter, k=float(k))
+        clipped = self.intersect(cutter, k=kf)
+        if kf <= 1e-12:
+            pad = 6.0
+            loose_cutter = slab(
+                x0=None if x_min is None else float(x_min) - pad,
+                x1=None if x_max is None else float(x_max) + pad,
+                y0=None if y_min is None else float(y_min) - pad,
+                y1=None if y_max is None else float(y_max) + pad,
+                z0=None if z_min is None else float(z_min) - pad,
+                z1=None if z_max is None else float(z_max) + pad,
+            )
+            planes: list[tuple[tuple[float, float, float], float]] = []
+            if x_min is not None:
+                planes.append(((1.0, 0.0, 0.0), float(x_min)))
+            if x_max is not None:
+                planes.append(((-1.0, 0.0, 0.0), -float(x_max)))
+            if y_min is not None:
+                planes.append(((0.0, 1.0, 0.0), float(y_min)))
+            if y_max is not None:
+                planes.append(((0.0, -1.0, 0.0), -float(y_max)))
+            if z_min is not None:
+                planes.append(((0.0, 0.0, 1.0), float(z_min)))
+            if z_max is not None:
+                planes.append(((0.0, 0.0, -1.0), -float(z_max)))
+            if self._exact_trim is not None:
+                prev_loose, prev_planes = self._exact_trim
+                loose_base = prev_loose.intersect(loose_cutter, k=0.0)
+                all_planes = prev_planes + tuple(planes)
+            else:
+                loose_base = self.intersect(loose_cutter, k=0.0)
+                all_planes = tuple(planes)
+            clipped._exact_trim = (loose_base, all_planes)
+        return clipped
 
     def flat_bottom(self, z: float = 0.0, *, k: float = 0.0) -> SDF3:
         """Trim everything below Z = *z* to create a flat bottom seating plane."""
@@ -842,10 +877,26 @@ class SDF3:
             d = d32 if p.dtype == np.float32 else d64
             return fn(p - d)
 
+        exact_trim = None
+        if self._exact_trim is not None:
+            prev_loose, prev_planes = self._exact_trim
+            shifted_planes = tuple(
+                (
+                    n,
+                    off
+                    + n[0] * float(d64[0])
+                    + n[1] * float(d64[1])
+                    + n[2] * float(d64[2]),
+                )
+                for n, off in prev_planes
+            )
+            exact_trim = (prev_loose.translate(d64), shifted_planes)
+
         return SDF3(
             _eval,
             transform_bounds_translate(self._bounds, d64),
             _axis_clip=_translate_axis_clip(self._axis_clip, d64),
+            _exact_trim=exact_trim,
         )
 
     def rotate(
@@ -2259,15 +2310,15 @@ class Part:
             # staircase creases right on the cut plane, then slice analytically via trim_by_plane.
             pad = 6.0
             base_for_mesh = self._mesh_current if self._mesh_current is not None else self._current
-            self._mesh_current = base_for_mesh.clip(
-                x_min=None if x_min is None else float(x_min) - pad,
-                x_max=None if x_max is None else float(x_max) + pad,
-                y_min=None if y_min is None else float(y_min) - pad,
-                y_max=None if y_max is None else float(y_max) + pad,
-                z_min=None if z_min is None else float(z_min) - pad,
-                z_max=None if z_max is None else float(z_max) + pad,
-                k=0.0,
+            loose_cutter = slab(
+                x0=None if x_min is None else float(x_min) - pad,
+                x1=None if x_max is None else float(x_max) + pad,
+                y0=None if y_min is None else float(y_min) - pad,
+                y1=None if y_max is None else float(y_max) + pad,
+                z0=None if z_min is None else float(z_min) - pad,
+                z1=None if z_max is None else float(z_max) + pad,
             )
+            self._mesh_current = base_for_mesh.intersect(loose_cutter, k=0.0)
             if x_min is not None:
                 self._exact_ops.append(("trim_plane", ((1.0, 0.0, 0.0), float(x_min))))
             if x_max is not None:

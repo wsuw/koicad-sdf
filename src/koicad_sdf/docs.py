@@ -58,7 +58,7 @@ def get_sdk_reference() -> dict[str, Any]:
                 "float32 two-stage B=4 narrow-band Marching Cubes + "
                 "zero-level-set gradient projection + connected-component diagnostics -> manifold3d 4.0 watertight Manifold"
             ),
-            "max_resolution": 160,
+            "max_resolution": 256,
         },
         "coordinates": {
             "units": "mm",
@@ -234,7 +234,7 @@ def get_sdk_reference() -> dict[str, Any]:
         "sandbox_rules": [
             "Define top-level def build(sdf, m3d, params, box): returning an SDF3 or m3d.Manifold.",
             "Only 'math' and 'typing' may be imported; no while loops, class defs, dunder access, or attribute mutation.",
-            "Resolution is capped at 160; profile_rz / extrude_polygon <= 256 pts; loft_sections <= 32 sections; SDF DAG cost <= 1024.",
+            "Resolution is capped at 256 (narrow-band up to 8M voxels); profile_rz / extrude_polygon <= 256 pts; loft_sections <= 32 sections; SDF DAG cost <= 1024.",
             "All SDF3, Bounds3, Manifold, and CrossSection objects are read-only sandbox proxies; never call SDF3 directly.",
             "Use hybrid sdf.to_manifold(...) + m3d.Manifold booleans when crisp planar/cylindrical cuts or mounting holes are needed.",
         ],

@@ -17,7 +17,10 @@ from .bench import format_benchmark_table, run_benchmark
 from .docs import format_sdk_reference_markdown, get_sdk_reference
 from .exporters import export_mesh
 from .mesh_engine import OrganicMeshError
-from .sandbox import SdfSandboxViolationError, execute_sdf_script_with_stats
+from .sandbox import (
+    SdfSandboxViolationError,
+    _execute_sdf_script_with_sdf,
+)
 
 __all__ = ["main"]
 
@@ -61,7 +64,7 @@ def _cmd_build(args: argparse.Namespace) -> int:
 
     t0 = time.perf_counter()
     try:
-        man, stats = execute_sdf_script_with_stats(
+        man, stats, organic_sdf = _execute_sdf_script_with_sdf(
             script_text,
             params=params,
             box=box,
@@ -73,7 +76,7 @@ def _cmd_build(args: argparse.Namespace) -> int:
             narrow_band=not bool(args.no_narrow_band),
             project_steps=int(args.project_steps),
         )
-        out_path = export_mesh(man, args.out)
+        out_path = export_mesh(man, args.out, sdf=organic_sdf)
     except (SdfSandboxViolationError, OrganicMeshError, ValueError, OSError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
@@ -146,7 +149,7 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional bounding box 'x0,y0,z0,x1,y1,z1' in mm (omit for auto-bounds).",
     )
-    p_build.add_argument("--res", type=int, default=96, help="Grid resolution (default: 96, max: 160).")
+    p_build.add_argument("--res", type=int, default=96, help="Grid resolution (default: 96, max: 256).")
     p_build.add_argument("--params", default="{}", help="JSON object of script parameters (default: '{}').")
     p_build.add_argument("--clip-to-box", action="store_true", help="Clip output mesh to --box.")
     p_build.add_argument("--simplify-tol", type=float, default=0.05, help="Mesh simplification tolerance in mm.")
