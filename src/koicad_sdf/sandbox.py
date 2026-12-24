@@ -107,6 +107,14 @@ SUPPORTED_SDF_PRESETS: frozenset[str] = frozenset(
 
 _TPMS_PRESETS: frozenset[str] = frozenset({"gyroid", "schwarz_p", "diamond_tpms"})
 
+_OPTIONAL_FORBIDDEN_NODE_NAMES: tuple[str, ...] = (
+    "TypeAlias",
+    "TryStar",
+    "TypeVar",
+    "ParamSpec",
+    "TypeVarTuple",
+)
+
 _FORBIDDEN_NODE_TYPES: tuple[type[ast.AST], ...] = (
     ast.While,
     ast.ClassDef,
@@ -117,12 +125,12 @@ _FORBIDDEN_NODE_TYPES: tuple[type[ast.AST], ...] = (
     ast.AsyncFor,
     ast.AsyncWith,
     ast.Match,
-    ast.TypeAlias,
-    ast.TryStar,
-    ast.TypeVar,
-    ast.ParamSpec,
-    ast.TypeVarTuple,
     ast.LShift,
+    *(
+        node_cls
+        for _name in _OPTIONAL_FORBIDDEN_NODE_NAMES
+        if (node_cls := getattr(ast, _name, None)) is not None
+    ),
 )
 
 _FORBIDDEN_NAMES: frozenset[str] = frozenset(
