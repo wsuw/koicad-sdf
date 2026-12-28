@@ -366,6 +366,7 @@ dependencies = [
 
 [package.optional-dependencies]
 dev = [
+    { name = "mcp" },
     { name = "pytest" },
 ]
 docs = [
@@ -378,6 +379,7 @@ mcp = [
 [package.metadata]
 requires-dist = [
     { name = "manifold3d", specifier = ">=4.0.0,<5" },
+    { name = "mcp", marker = "extra == 'dev'", specifier = ">=1.2.0" },
     { name = "mcp", marker = "extra == 'mcp'", specifier = ">=1.2.0" },
     { name = "mkdocs-material", marker = "extra == 'docs'", specifier = ">=9.5" },
     { name = "numpy", specifier = ">=2.0" },

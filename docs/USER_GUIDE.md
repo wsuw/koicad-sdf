@@ -22,7 +22,8 @@
 - 推荐使用 [`uv`](https://docs.astral.sh/uv/)
 
 ```bash
-cd /home/wsuw/koicad-sdf
+git clone https://github.com/wsuw/koicad-sdf.git
+cd koicad-sdf
 uv sync --extra dev
 uv run pytest -q
 ```
@@ -186,4 +187,34 @@ uv run koicad-sdf bench --compare --res 96 --json
 
 - **报错 `SDF produced an empty volume inside bounds`**：报错信息会直接打印 `shape_bounds` 与 `eval_bounds`。常见原因是忘了把模型对齐到盒内——直接在返回前加 `.fit_box(box, anchor_z="min")` 或 `.align(z="min")` 即可。
 - **报错 `unbounded`（自动定界失败）**：`gyroid`/`plane`/`slab`（单侧开口）等无限原语没有有限 `bounds`，请先与有限体做 `.intersect(...)` 或显式传入 `--box`。
-- **想做锐利安装孔/平直切口**：不要靠堆高 SDF 分辨率硬抗，直接把有机主体转 `body = sdf.to_manifold(shape, resolution=96)`，再用 `body - m3d.Manifold.cylinder(...)` 做精确流形布尔切割。
+- **想做锐利安装孔/平直切口**：不要靠堆高 SDF 分辨率硬抗，直接把有机主体转 `body = sdf.to_manifold(shape, resolution=96)`，再用 `body - m3d.Manifold.cylinder(...)` 做精确流形布尔切割，或直接调用 `shape.flat_bottom(0.0)` / `shape.flat_top(...)`（底层使用解析 `manifold3d.Manifold.trim_by_plane` 精确平面裁切）。
+- **薄壁壳体配高细长杆时避免边缘锯齿**：不要把 9mm 薄灯罩和 800mm 细长吊杆塞进同一个大包围盒里做低分辨率 SDF（体素步长会被拉大到 `~9mm`）；应将薄壁有机壳体保留在紧凑包围盒内，或用主平台 `koicad-cad` 建细长吊杆、`koicad-sdf` 专注建紧凑薄壳！
+
+---
+
+## 9. MCP Server 与上线极限压测数据（v2.3.1）
+
+### AI Agent MCP Server（`koicad-sdf-mcp`）
+
+```json
+{
+  "mcpServers": {
+    "koicad-sdf": {
+      "command": "uvx",
+      "args": ["--from", "koicad-sdf[mcp]", "koicad-sdf-mcp"]
+    }
+  }
+}
+```
+
+暴露 4 个确定性工具：`koicad_sdf_docs`、`koicad_sdf_validate`、`koicad_sdf_build`、`koicad_sdf_benchmark`。
+
+### 上线极限压测实测数据（复核旋转体 + 空腔 + Gyroid TPMS 晶格 + 双平面 `trim_by_plane`）
+
+| 压测项 | 实测结果 |
+|---|---|
+| `res=192`（3.29M 体素，窄带仅求值 1.27M 点） | **`6.82 s`**，**86,792 面**，水密 `No error`，平均表面残差 **`0.0262 mm`** |
+| `res=256`（7.84M 体素，窄带仅求值 2.60M 点） | **`11.87 s`**，**90,430 面**，水密 `No error`，平均表面残差 **`0.0260 mm`** |
+| `res=512` 恶意高分辨率防爆测试 | 自动限流至 `7.53M <= 8M` 体素，零 OOM |
+| AST 沙盒恶意逃逸攻防测试（3 类载荷） | **3/3 全部拦截** |
+| 全量测试套件（`uv sync --extra dev && uv run pytest`） | **211/211 通过**，跨仓导入 **0 违规** |
